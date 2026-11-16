@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+*.png
+*.jpg
+*.jpeg
+*.webp
+*.gif
+*.bmp
+*.safetensors
+*.ckpt
+*.pt
+*.pth
+*.onnx
+*.bin
