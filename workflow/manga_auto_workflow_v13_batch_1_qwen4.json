@@ -1,0 +1,912 @@
+{
+  "id": "8fa145b6-5556-4ef0-a2bc-689c279b2c18",
+  "revision": 0,
+  "last_node_id": 25,
+  "last_link_id": 16,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "Note",
+      "pos": [
+        -120,
+        -230
+      ],
+      "size": [
+        1120,
+        180
+      ],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [],
+      "properties": {
+        "Node name for S&R": "Note"
+      },
+      "title": "Phase 1 使用說明（整本只載 1 次 Qwen4）",
+      "widgets_values": [
+        "【Batch Phase 1 / 3】整本 Qwen4-35B 預跑寫 Prompt（全程只載入 1 次 Qwen4、絕不反覆卸載！）：\n1. 在 #10 SequentialImageLoader 填你的漫畫資料夾路徑（index 設 0、control_after_generate = increment）。\n2. 右下角 Queue 的 Batch Count 設為「總頁數」（例如 44），按下 Queue！\n3. 所有分格的性別、頭/純身體狀態、服裝、表情與中英 Prompt 會自動存進「<漫畫資料夾>\\.v13_cache\\qwen4\\」。\n4. 跑完後接續執行 Phase 2 (manga_auto_workflow_v13_batch_2_stage1.json) 即可（SDXL 與 Anima 共用這份快取）。"
+      ],
+      "color": "#432",
+      "bgcolor": "#653"
+    },
+    {
+      "id": 10,
+      "type": "SequentialImageLoader",
+      "pos": [
+        -110,
+        60
+      ],
+      "size": [
+        330,
+        260
+      ],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "image",
+          "type": "IMAGE",
+          "slot_index": 0,
+          "links": [
+            2,
+            4,
+            6
+          ]
+        },
+        {
+          "name": "mask",
+          "type": "MASK",
+          "slot_index": 1,
+          "links": []
+        },
+        {
+          "name": "filename",
+          "type": "STRING",
+          "slot_index": 2,
+          "links": []
+        },
+        {
+          "name": "index",
+          "type": "INT",
+          "slot_index": 3,
+          "links": []
+        },
+        {
+          "name": "total",
+          "type": "INT",
+          "slot_index": 4,
+          "links": []
+        },
+        {
+          "name": "file_path",
+          "type": "STRING",
+          "slot_index": 5,
+          "links": [
+            14
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "SequentialImageLoader"
+      },
+      "title": "1. 批次資料夾載入（設定 Batch Count = 總頁數）",
+      "widgets_values": [
+        "PATH_TO_MANGA_FOLDER",
+        false,
+        0,
+        "increment",
+        "all",
+        false
+      ]
+    },
+    {
+      "id": 11,
+      "type": "UltralyticsDetectorProvider",
+      "pos": [
+        -110,
+        440
+      ],
+      "size": [
+        310,
+        80
+      ],
+      "flags": {},
+      "order": 2,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "BBOX_DETECTOR",
+          "type": "BBOX_DETECTOR",
+          "slot_index": 0,
+          "links": []
+        },
+        {
+          "name": "SEGM_DETECTOR",
+          "type": "SEGM_DETECTOR",
+          "slot_index": 1,
+          "links": [
+            1,
+            8
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "UltralyticsDetectorProvider"
+      },
+      "title": "分鏡/氣泡偵測模型",
+      "widgets_values": [
+        "segm/manga_page_element_safe_conversion.pt"
+      ]
+    },
+    {
+      "id": 12,
+      "type": "SegmDetectorSEGS",
+      "pos": [
+        250,
+        440
+      ],
+      "size": [
+        280,
+        180
+      ],
+      "flags": {},
+      "order": 3,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "segm_detector",
+          "type": "SEGM_DETECTOR",
+          "link": 1
+        },
+        {
+          "name": "image",
+          "type": "IMAGE",
+          "link": 2
+        }
+      ],
+      "outputs": [
+        {
+          "name": "SEGS",
+          "type": "SEGS",
+          "slot_index": 0,
+          "links": [
+            3
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "SegmDetectorSEGS"
+      },
+      "title": "偵測對話氣泡 (speech_bubble)",
+      "widgets_values": [
+        0.2,
+        4,
+        1,
+        10,
+        "speech_bubble"
+      ]
+    },
+    {
+      "id": 13,
+      "type": "SegsToCombinedMask",
+      "pos": [
+        560,
+        440
+      ],
+      "size": [
+        220,
+        60
+      ],
+      "flags": {},
+      "order": 4,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "segs",
+          "type": "SEGS",
+          "link": 3
+        }
+      ],
+      "outputs": [
+        {
+          "name": "MASK",
+          "type": "MASK",
+          "slot_index": 0,
+          "links": [
+            5
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "SegsToCombinedMask"
+      },
+      "title": "氣泡合併遮罩"
+    },
+    {
+      "id": 14,
+      "type": "MangaTextLayerClean",
+      "pos": [
+        250,
+        60
+      ],
+      "size": [
+        350,
+        260
+      ],
+      "flags": {},
+      "order": 5,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "image",
+          "type": "IMAGE",
+          "link": 4
+        },
+        {
+          "name": "balloon_mask",
+          "type": "MASK",
+          "link": 5,
+          "shape": 7
+        }
+      ],
+      "outputs": [
+        {
+          "name": "clean_image",
+          "type": "IMAGE",
+          "slot_index": 0,
+          "links": [
+            9
+          ]
+        },
+        {
+          "name": "text_stroke_mask",
+          "type": "MASK",
+          "slot_index": 1,
+          "links": [
+            7
+          ]
+        },
+        {
+          "name": "empty_text_block",
+          "type": "MASK",
+          "slot_index": 2,
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "MangaTextLayerClean"
+      },
+      "title": "2. 去字＋文字區塊防誤判保護遮罩",
+      "widgets_values": [
+        "all_text_and_valid_balloons",
+        true,
+        0.32,
+        2,
+        2,
+        7,
+        false
+      ]
+    },
+    {
+      "id": 15,
+      "type": "ImageAndMaskPreview",
+      "pos": [
+        640,
+        60
+      ],
+      "size": [
+        240,
+        240
+      ],
+      "flags": {},
+      "order": 6,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "image",
+          "type": "IMAGE",
+          "link": 6
+        },
+        {
+          "name": "mask",
+          "type": "MASK",
+          "link": 7
+        }
+      ],
+      "outputs": [],
+      "properties": {
+        "Node name for S&R": "ImageAndMaskPreview"
+      },
+      "title": "文字保護遮罩預覽",
+      "widgets_values": [
+        0.5,
+        "255,255,0",
+        false
+      ]
+    },
+    {
+      "id": 16,
+      "type": "MangaPanelSplit",
+      "pos": [
+        640,
+        340
+      ],
+      "size": [
+        320,
+        190
+      ],
+      "flags": {},
+      "order": 7,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "segm_detector",
+          "type": "SEGM_DETECTOR",
+          "link": 8
+        },
+        {
+          "name": "image",
+          "type": "IMAGE",
+          "link": 9
+        }
+      ],
+      "outputs": [
+        {
+          "name": "SEGS",
+          "type": "SEGS",
+          "slot_index": 0,
+          "links": [
+            10
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "MangaPanelSplit"
+      },
+      "title": "3. 智慧分鏡切分",
+      "widgets_values": [
+        "auto_panels",
+        0.25,
+        3,
+        0.03,
+        "frame"
+      ]
+    },
+    {
+      "id": 17,
+      "type": "ImpactDecomposeSEGS",
+      "pos": [
+        920,
+        60
+      ],
+      "size": [
+        200,
+        90
+      ],
+      "flags": {},
+      "order": 8,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "segs",
+          "type": "SEGS",
+          "link": 10
+        }
+      ],
+      "outputs": [
+        {
+          "name": "SEGS_HEADER",
+          "type": "SEGS_HEADER",
+          "slot_index": 0,
+          "links": []
+        },
+        {
+          "name": "SEG_ELT",
+          "type": "SEG_ELT",
+          "slot_index": 1,
+          "links": [
+            11
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "ImpactDecomposeSEGS"
+      },
+      "title": "展開各分格 (List)"
+    },
+    {
+      "id": 18,
+      "type": "ImpactFrom_SEG_ELT",
+      "pos": [
+        920,
+        190
+      ],
+      "size": [
+        200,
+        210
+      ],
+      "flags": {},
+      "order": 9,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "seg_elt",
+          "type": "SEG_ELT",
+          "link": 11
+        }
+      ],
+      "outputs": [
+        {
+          "name": "seg_elt",
+          "type": "SEG_ELT",
+          "slot_index": 0,
+          "links": []
+        },
+        {
+          "name": "cropped_image",
+          "type": "IMAGE",
+          "slot_index": 1,
+          "links": [
+            12,
+            13
+          ]
+        },
+        {
+          "name": "cropped_mask",
+          "type": "MASK",
+          "slot_index": 2,
+          "links": []
+        },
+        {
+          "name": "crop_region",
+          "type": "SEG_ELT_crop_region",
+          "slot_index": 3,
+          "links": []
+        },
+        {
+          "name": "bbox",
+          "type": "SEG_ELT_bbox",
+          "slot_index": 4,
+          "links": []
+        },
+        {
+          "name": "control_net_wrapper",
+          "type": "SEG_ELT_control_net_wrapper",
+          "slot_index": 5,
+          "links": []
+        },
+        {
+          "name": "confidence",
+          "type": "FLOAT",
+          "slot_index": 6,
+          "links": []
+        },
+        {
+          "name": "label",
+          "type": "STRING",
+          "slot_index": 7,
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "ImpactFrom_SEG_ELT"
+      },
+      "title": "取出單格影像"
+    },
+    {
+      "id": 19,
+      "type": "GetImageSize",
+      "pos": [
+        920,
+        440
+      ],
+      "size": [
+        190,
+        80
+      ],
+      "flags": {},
+      "order": 10,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "image",
+          "type": "IMAGE",
+          "link": 12
+        }
+      ],
+      "outputs": [
+        {
+          "name": "width",
+          "type": "INT",
+          "slot_index": 0,
+          "links": []
+        },
+        {
+          "name": "height",
+          "type": "INT",
+          "slot_index": 1,
+          "links": []
+        },
+        {
+          "name": "batch_size",
+          "type": "INT",
+          "slot_index": 2,
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "GetImageSize"
+      },
+      "title": "記錄原分格寬高"
+    },
+    {
+      "id": 20,
+      "type": "MangaQwen4GenderRouter",
+      "pos": [
+        1210,
+        60
+      ],
+      "size": [
+        500,
+        660
+      ],
+      "flags": {},
+      "order": 11,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "image",
+          "type": "IMAGE",
+          "link": 13
+        },
+        {
+          "name": "cache_dir",
+          "type": "STRING",
+          "link": null,
+          "widget": {
+            "name": "cache_dir"
+          },
+          "shape": 7
+        },
+        {
+          "name": "source_file_path",
+          "type": "STRING",
+          "link": 14,
+          "shape": 7
+        }
+      ],
+      "outputs": [
+        {
+          "name": "panel_type",
+          "type": "STRING",
+          "slot_index": 0,
+          "links": []
+        },
+        {
+          "name": "stage1_prompt",
+          "type": "STRING",
+          "slot_index": 1,
+          "links": []
+        },
+        {
+          "name": "global_positive",
+          "type": "STRING",
+          "slot_index": 2,
+          "links": []
+        },
+        {
+          "name": "global_negative",
+          "type": "STRING",
+          "slot_index": 3,
+          "links": []
+        },
+        {
+          "name": "female_face_pos",
+          "type": "STRING",
+          "slot_index": 4,
+          "links": []
+        },
+        {
+          "name": "male_face_pos",
+          "type": "STRING",
+          "slot_index": 5,
+          "links": []
+        },
+        {
+          "name": "male_face_neg",
+          "type": "STRING",
+          "slot_index": 6,
+          "links": []
+        },
+        {
+          "name": "stage2_denoise",
+          "type": "FLOAT",
+          "slot_index": 7,
+          "links": []
+        },
+        {
+          "name": "use_female_lora",
+          "type": "BOOLEAN",
+          "slot_index": 8,
+          "links": []
+        },
+        {
+          "name": "face_gender_map",
+          "type": "STRING",
+          "slot_index": 9,
+          "links": []
+        },
+        {
+          "name": "debug_info",
+          "type": "STRING",
+          "slot_index": 10,
+          "links": [
+            15,
+            16
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "MangaQwen4GenderRouter"
+      },
+      "title": "4. Qwen4-35B 1v1 性別與構圖路由器（內建 .v13_cache 磁碟快取）",
+      "widgets_values": [
+        "sdxl_booru",
+        true,
+        "Qwen4-35B-A3B-abliterated (SC117 UD-IQ4_XS, High Fidelity)",
+        "resident_low_vram_fast (~4GB VRAM, ~9.5s/img, keeps Anima)",
+        "PATH_TO_QWEN4_DEPLOY_DIR",
+        "masterpiece, best quality, absurdres, highres, very aesthetic, detailed eyes",
+        "1boy, male focus, masterpiece, best quality, absurdres, highres, very aesthetic",
+        "1boy, 1girl, couple, masterpiece, best quality, absurdres, highres, very aesthetic, detailed eyes",
+        "no humans, masterpiece, best quality, absurdres, highres, very aesthetic, detailed background",
+        "earrings, belly button on clothes, navel through fabric, safe_neg, bad quality, worst quality, worst detail, sketch, censor, score_5, score_4, score_3_down, ugly, poorly drawn face, blurry, blurry face, blurry eyes, poorly drawn eyes, patreon, artist name, borders, toolbars, hands, english text, text, text bubble, monochrome, mosaic censorship, censored, greyscale, bar censor",
+        0.44,
+        0.34,
+        0.44,
+        0.34,
+        "face_yolov8m.pt",
+        0.25,
+        512,
+        896,
+        true,
+        "http://127.0.0.1:8080/v1/chat/completions",
+        ""
+      ],
+      "color": "#432",
+      "bgcolor": "#653"
+    },
+    {
+      "id": 21,
+      "type": "PreviewAny",
+      "pos": [
+        1210,
+        760
+      ],
+      "size": [
+        500,
+        190
+      ],
+      "flags": {},
+      "order": 12,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "source",
+          "type": "*",
+          "link": 15
+        }
+      ],
+      "outputs": [],
+      "properties": {
+        "Node name for S&R": "PreviewAny"
+      },
+      "title": "路由結果預覽（性別・頭/純身體・服裝・表情）"
+    },
+    {
+      "id": 25,
+      "type": "MangaBatchPhaseDone",
+      "pos": [
+        1760,
+        60
+      ],
+      "size": [
+        310,
+        110
+      ],
+      "flags": {},
+      "order": 13,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "status_text",
+          "type": "STRING",
+          "link": 16
+        }
+      ],
+      "outputs": [],
+      "properties": {
+        "Node name for S&R": "MangaBatchPhaseDone"
+      },
+      "title": "Phase 1 完成訊號（已寫入 .v13_cache\\qwen4）",
+      "widgets_values": [
+        "Phase1 Qwen4 Cached"
+      ],
+      "color": "#244",
+      "bgcolor": "#366"
+    }
+  ],
+  "links": [
+    [
+      1,
+      11,
+      1,
+      12,
+      0,
+      "SEGM_DETECTOR"
+    ],
+    [
+      2,
+      10,
+      0,
+      12,
+      1,
+      "IMAGE"
+    ],
+    [
+      3,
+      12,
+      0,
+      13,
+      0,
+      "SEGS"
+    ],
+    [
+      4,
+      10,
+      0,
+      14,
+      0,
+      "IMAGE"
+    ],
+    [
+      5,
+      13,
+      0,
+      14,
+      1,
+      "MASK"
+    ],
+    [
+      6,
+      10,
+      0,
+      15,
+      0,
+      "IMAGE"
+    ],
+    [
+      7,
+      14,
+      1,
+      15,
+      1,
+      "MASK"
+    ],
+    [
+      8,
+      11,
+      1,
+      16,
+      0,
+      "SEGM_DETECTOR"
+    ],
+    [
+      9,
+      14,
+      0,
+      16,
+      1,
+      "IMAGE"
+    ],
+    [
+      10,
+      16,
+      0,
+      17,
+      0,
+      "SEGS"
+    ],
+    [
+      11,
+      17,
+      1,
+      18,
+      0,
+      "SEG_ELT"
+    ],
+    [
+      12,
+      18,
+      1,
+      19,
+      0,
+      "IMAGE"
+    ],
+    [
+      13,
+      18,
+      1,
+      20,
+      0,
+      "IMAGE"
+    ],
+    [
+      14,
+      10,
+      5,
+      20,
+      2,
+      "STRING"
+    ],
+    [
+      15,
+      20,
+      10,
+      21,
+      0,
+      "*"
+    ],
+    [
+      16,
+      20,
+      10,
+      25,
+      0,
+      "STRING"
+    ]
+  ],
+  "groups": [
+    {
+      "id": 1,
+      "title": "Pass 0：載入漫畫頁・防誤判去字保護・智慧分鏡切分",
+      "bounding": [
+        -140,
+        -10,
+        1280,
+        760
+      ],
+      "color": "#3f789e",
+      "font_size": 24,
+      "flags": {}
+    },
+    {
+      "id": 2,
+      "title": "Phase 1：Qwen4-35B 全本常駐批次寫快取（不卸載）",
+      "bounding": [
+        1180,
+        -10,
+        920,
+        990
+      ],
+      "color": "#8e5a2b",
+      "font_size": 24,
+      "flags": {}
+    }
+  ],
+  "config": {},
+  "extra": {
+    "ds": {
+      "scale": 0.45,
+      "offset": [
+        100,
+        100
+      ]
+    }
+  },
+  "version": 0.4
+}

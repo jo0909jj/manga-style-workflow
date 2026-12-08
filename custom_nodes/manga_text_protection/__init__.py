@@ -1,6 +1,7 @@
 import inspect
 import json
 import logging
+import os
 import re
 from pathlib import Path
 
@@ -890,7 +891,9 @@ def _get_ort_session(cache, model_path, num_threads=8):
 
 
 def _run_ctd_stroke_mask(rgb, ctd_path):
-    """Run comic-text-detector.onnx and return full-resolution [0, 1] pixel-level text stroke probability map."""
+    """Run comic-text-detector.onnx and return full-resolution [0, 1] pixel-level text stroke probability map,
+    gated by YOLO text-block detections (blk) + high-confidence DBNet SFX clusters to eliminate false positives
+    on character faces, eyebrows, mouths, and clothing lace."""
     h, w = rgb.shape[:2]
     scale = min(1024.0 / h, 1024.0 / w)
     nh, nw = max(1, int(round(h * scale))), max(1, int(round(w * scale)))
@@ -900,10 +903,47 @@ def _run_ctd_stroke_mask(rgb, ctd_path):
     inp = canvas.transpose(2, 0, 1)[None].astype(np.float32) / 255.0
     sess = _get_ort_session(_CTD_SESSIONS, ctd_path)
     outputs = sess.run(None, {sess.get_inputs()[0].name: inp})
-    # Output index 1 is 'seg' [1, 1, 1024, 1024]
+
+    # outputs[0]: blk [1, N, 7], outputs[1]: seg [1, 1, 1024, 1024], outputs[2]: det [1, 2, 1024, 1024]
     seg = outputs[1][0, 0, :nh, :nw]
-    seg_full = cv2.resize(seg, (w, h), interpolation=cv2.INTER_LINEAR)
-    return np.clip(seg_full, 0.0, 1.0).astype(np.float32)
+    seg_full = np.clip(cv2.resize(seg, (w, h), interpolation=cv2.INTER_LINEAR), 0.0, 1.0).astype(np.float32)
+
+    if len(outputs) >= 3:
+        blk = outputs[0][0]
+        det = outputs[2][0, 0, :nh, :nw]
+        det_full = np.clip(cv2.resize(det, (w, h), interpolation=cv2.INTER_LINEAR), 0.0, 1.0).astype(np.float32)
+
+        # 1) YOLO text-block gate (conf >= 0.25) covers dialogue, titles, captions cleanly with 0 face/lace noise
+        gate = np.zeros((h, w), dtype=np.uint8)
+        for b in blk[blk[:, 4] >= 0.25]:
+            cx, cy, bw, bh = b[:4]
+            pad_x = min(36, max(10, int(round(bw * 0.04 / scale))))
+            pad_y = min(36, max(10, int(round(bh * 0.04 / scale))))
+            x1 = max(0, int((cx - bw * 0.5) / scale) - pad_x)
+            y1 = max(0, int((cy - bh * 0.5) / scale) - pad_y)
+            x2 = min(w, int((cx + bw * 0.5) / scale) + pad_x)
+            y2 = min(h, int((cy + bh * 0.5) / scale) + pad_y)
+            gate[y1:y2, x1:x2] = 1
+
+        # 2) Preserve stylized hand-drawn SFX outside blk only when BOTH seg & DBNet det are strongly confident
+        cand = ((seg_full >= 0.30) & (gate == 0)).astype(np.uint8)
+        if np.any(cand):
+            n_lbl, lbls, stats, _ = cv2.connectedComponentsWithStats(cand, 8)
+            min_sfx_area = max(80, int(h * w * 0.00018))
+            for i in range(1, n_lbl):
+                if stats[i, cv2.CC_STAT_AREA] < min_sfx_area:
+                    continue
+                x, y, cw, ch = (
+                    stats[i, cv2.CC_STAT_LEFT], stats[i, cv2.CC_STAT_TOP],
+                    stats[i, cv2.CC_STAT_WIDTH], stats[i, cv2.CC_STAT_HEIGHT],
+                )
+                sub_m = lbls[y:y + ch, x:x + cw] == i
+                if float(seg_full[y:y + ch, x:x + cw][sub_m].max()) >= 0.88 and float(det_full[y:y + ch, x:x + cw][sub_m].max()) >= 0.55:
+                    gate[y:y + ch, x:x + cw][sub_m] = 1
+
+        seg_full = seg_full * gate.astype(np.float32)
+
+    return seg_full
 
 
 def _run_lama_manga_cropped(rgb, erase_mask_bool, lama_path, pad=56, max_crop=1024):
@@ -1199,6 +1239,1653 @@ class MangaPanelSplit:
         return (((h, w), panel_segs), len(panel_segs))
 
 
+_UNCENSORED_VL_CACHE = {}
+_UNCENSORED_VL_CAPTION_CACHE = {}
+
+
+def _resolve_hf_local_snapshot(model_id):
+    import os
+    if os.path.isdir(model_id):
+        return model_id
+    cache_name = "models--" + model_id.replace("/", "--")
+    hub_dir = os.path.join(os.path.expanduser("~"), ".cache", "huggingface", "hub", cache_name, "snapshots")
+    if os.path.isdir(hub_dir):
+        snaps = sorted(
+            [os.path.join(hub_dir, d) for d in os.listdir(hub_dir) if os.path.isdir(os.path.join(hub_dir, d))],
+            key=os.path.getmtime,
+            reverse=True,
+        )
+        if snaps:
+            return snaps[0]
+    return model_id
+
+
+class MangaUncensoredVLCaption:
+    """Uncensored local Qwen3-VL captioner (default: drguolai/Qwen3-VL-8B-NSFW-Caption-V4.5, 4-bit NF4)."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        default_sys = (
+            "You are an uncensored, factual visual captioner paired with a ControlNet lineart adapter "
+            "for anime/manga redrawing. Write 1-2 short, direct English sentences (35-70 words) covering "
+            "ONLY clearly visible facts: camera angle (close-up, side view, from above, etc.), exact number "
+            "and gender of characters, high-level pose and physical contact or sexual action, exact clothing "
+            "items and exact colors (or explicit nudity), facial expression and gaze direction, and exact "
+            "background color/elements. CRITICAL RULES: (1) NEVER specify 'left hand' or 'right hand' or "
+            "detailed limb coordinates — let the ControlNet lineart control exact limb placement. "
+            "(2) NEVER use uncertain words like 'possibly', 'presumably', 'appears to', or 'looks like'. "
+            "(3) NEVER mention art style, comic panels, speech bubbles, text, or sound effects. "
+            "(4) NEVER invent unseen objects or extra people."
+        )
+        default_usr = (
+            "State the camera view, character count and gender, exact clothing colors, physical action/contact, "
+            "facial expression, and background concisely in factual English without specifying left/right hands or guessing."
+        )
+        return {
+            "required": {
+                "image": ("IMAGE",),
+                "model_id": ("STRING", {"default": "drguolai/Qwen3-VL-8B-NSFW-Caption-V4.5"}),
+                "system_prompt": ("STRING", {"multiline": True, "default": default_sys}),
+                "user_prompt": ("STRING", {"multiline": True, "default": default_usr}),
+                "max_new_tokens": ("INT", {"default": 160, "min": 32, "max": 512, "step": 16}),
+                "max_image_size": ("INT", {"default": 768, "min": 384, "max": 1280, "step": 64}),
+                "quantization": (["4bit_nf4", "bf16_auto"], {"default": "4bit_nf4"}),
+                "unload_mode": (["keep_loaded", "unload_after_run"], {"default": "keep_loaded"}),
+            }
+        }
+
+    RETURN_TYPES = ("STRING",)
+    RETURN_NAMES = ("caption",)
+    FUNCTION = "caption"
+    CATEGORY = "image/manga"
+
+    def _load_vlm(self, model_id, quantization):
+        import gc
+        import os
+        import comfy.model_management as mm
+        from transformers import Qwen3VLForConditionalGeneration, AutoProcessor
+
+        cache_key = (model_id, quantization)
+        if cache_key in _UNCENSORED_VL_CACHE:
+            return _UNCENSORED_VL_CACHE[cache_key]
+
+        # Clear any previously cached VLM and ask ComfyUI to free VRAM before loading
+        if _UNCENSORED_VL_CACHE:
+            _UNCENSORED_VL_CACHE.clear()
+            gc.collect()
+        mm.unload_all_models()
+        mm.soft_empty_cache()
+
+        resolved = _resolve_hf_local_snapshot(model_id)
+        local_only = os.path.isdir(resolved)
+        logging.info("MangaUncensoredVLCaption: loading %s (quant=%s, local=%s)...", resolved, quantization, local_only)
+
+        processor = AutoProcessor.from_pretrained(resolved, local_files_only=local_only)
+        if quantization == "4bit_nf4":
+            from transformers import BitsAndBytesConfig
+            bnb_cfg = BitsAndBytesConfig(
+                load_in_4bit=True,
+                bnb_4bit_compute_dtype=torch.bfloat16,
+                bnb_4bit_quant_type="nf4",
+                bnb_4bit_use_double_quant=True,
+            )
+            model = Qwen3VLForConditionalGeneration.from_pretrained(
+                resolved,
+                quantization_config=bnb_cfg,
+                device_map={"": 0},
+                dtype=torch.bfloat16,
+                local_files_only=local_only,
+            )
+        else:
+            model = Qwen3VLForConditionalGeneration.from_pretrained(
+                resolved,
+                device_map="auto",
+                dtype=torch.bfloat16,
+                local_files_only=local_only,
+            )
+        model.eval()
+        _UNCENSORED_VL_CACHE[cache_key] = (model, processor)
+        return model, processor
+
+    def caption(self, image, model_id, system_prompt, user_prompt,
+                max_new_tokens, max_image_size, quantization, unload_mode):
+        import gc
+        import hashlib
+        from PIL import Image
+        import comfy.model_management as mm
+
+        img_np = (image[0].detach().cpu().numpy() * 255.0).clip(0, 255).astype(np.uint8)
+        pil_img = Image.fromarray(img_np, mode="RGB")
+        pil_img.thumbnail((int(max_image_size), int(max_image_size)), Image.LANCZOS)
+
+        sig = hashlib.sha1(
+            pil_img.tobytes()
+            + f"|{model_id}|{system_prompt}|{user_prompt}|{max_new_tokens}|{max_image_size}".encode("utf-8")
+        ).hexdigest()
+        if sig in _UNCENSORED_VL_CAPTION_CACHE:
+            cached = _UNCENSORED_VL_CAPTION_CACHE[sig]
+            logging.info("MangaUncensoredVLCaption: cache hit (%d chars).", len(cached))
+            return (cached,)
+
+        model, processor = self._load_vlm(model_id, quantization)
+
+        messages = []
+        if system_prompt.strip():
+            messages.append({"role": "system", "content": [{"type": "text", "text": system_prompt.strip()}]})
+        messages.append({
+            "role": "user",
+            "content": [
+                {"type": "image", "image": pil_img},
+                {"type": "text", "text": user_prompt.strip() or "Describe this image explicitly and concisely in English."},
+            ],
+        })
+
+        inputs = processor.apply_chat_template(
+            messages,
+            tokenize=True,
+            add_generation_prompt=True,
+            return_dict=True,
+            return_tensors="pt",
+        )
+        device = next(model.parameters()).device
+        inputs = {k: v.to(device) if hasattr(v, "to") else v for k, v in inputs.items()}
+
+        with torch.inference_mode():
+            out_ids = model.generate(**inputs, max_new_tokens=int(max_new_tokens), do_sample=False)
+        gen_ids = out_ids[:, inputs["input_ids"].shape[1]:]
+        text = processor.batch_decode(gen_ids, skip_special_tokens=True)[0].strip()
+        _, sep, after = text.partition("</think>")
+        text = (after if sep else text).strip()
+
+        del inputs, out_ids, gen_ids
+        if unload_mode == "unload_after_run":
+            _UNCENSORED_VL_CACHE.clear()
+            del model, processor
+            gc.collect()
+            mm.soft_empty_cache()
+
+        if len(_UNCENSORED_VL_CAPTION_CACHE) > 256:
+            _UNCENSORED_VL_CAPTION_CACHE.clear()
+        _UNCENSORED_VL_CAPTION_CACHE[sig] = text
+        logging.info("MangaUncensoredVLCaption: %s", text[:240])
+        return (text,)
+
+
+_DEPTH_V2_CACHE = {}
+
+
+class MangaDepthAnythingV2:
+    """Fast local Depth Anything V2 depth map generator (white=near, black=far) for Anima LLLite Depth."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "image": ("IMAGE",),
+                "model_id": ([
+                    "depth-anything/Depth-Anything-V2-Small-hf",
+                    "depth-anything/Depth-Anything-V2-Base-hf",
+                    "depth-anything/Depth-Anything-V2-Large-hf",
+                ], {"default": "depth-anything/Depth-Anything-V2-Small-hf"}),
+                "invert": ("BOOLEAN", {"default": False}),
+            }
+        }
+
+    RETURN_TYPES = ("IMAGE",)
+    RETURN_NAMES = ("depth_image",)
+    FUNCTION = "estimate"
+    CATEGORY = "image/manga"
+
+    def estimate(self, image, model_id, invert):
+        from PIL import Image
+        import torch.nn.functional as F
+        from transformers import AutoImageProcessor, AutoModelForDepthEstimation
+        import comfy.model_management as mm
+
+        device = mm.get_torch_device()
+        if model_id not in _DEPTH_V2_CACHE:
+            logging.info("MangaDepthAnythingV2: loading %s...", model_id)
+            proc = AutoImageProcessor.from_pretrained(model_id)
+            mdl = AutoModelForDepthEstimation.from_pretrained(model_id).to(device).eval()
+            _DEPTH_V2_CACHE[model_id] = (proc, mdl)
+        proc, mdl = _DEPTH_V2_CACHE[model_id]
+        if next(mdl.parameters()).device != device:
+            mdl = mdl.to(device)
+
+        out_list = []
+        for idx in range(image.shape[0]):
+            h, w = int(image.shape[1]), int(image.shape[2])
+            img_np = (image[idx].detach().cpu().numpy() * 255.0).clip(0, 255).astype(np.uint8)
+            pil_img = Image.fromarray(img_np, mode="RGB")
+            inputs = proc(images=pil_img, return_tensors="pt")
+            inputs = {k: v.to(device) for k, v in inputs.items()}
+            with torch.inference_mode():
+                pred = mdl(**inputs).predicted_depth
+            pred = F.interpolate(pred.unsqueeze(1), size=(h, w), mode="bicubic", align_corners=False).squeeze(0).squeeze(0)
+            p_min = float(pred.min().item())
+            p_max = float(pred.max().item())
+            norm = (pred - p_min) / max(1e-6, p_max - p_min)
+            norm = norm.clamp(0.0, 1.0)
+            if invert:
+                norm = 1.0 - norm
+            rgb = norm.unsqueeze(-1).repeat(1, 1, 3).detach().cpu().float()
+            out_list.append(rgb)
+
+        return (torch.stack(out_list, dim=0),)
+
+
+_QWEN4_VL_CAPTION_CACHE = {}
+_QWEN4_SERVER_LOCK = None
+_QWEN4_MANAGED_SERVER = {"proc": None, "key": None, "port": 18188, "log_file": None}
+
+
+def _get_qwen4_lock():
+    global _QWEN4_SERVER_LOCK
+    if _QWEN4_SERVER_LOCK is None:
+        import threading
+        _QWEN4_SERVER_LOCK = threading.Lock()
+    return _QWEN4_SERVER_LOCK
+
+
+def _stop_qwen4_managed_server():
+    proc = _QWEN4_MANAGED_SERVER.get("proc")
+    if proc is not None:
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except Exception:
+                    proc.kill()
+        except Exception:
+            pass
+    lf = _QWEN4_MANAGED_SERVER.get("log_file")
+    if lf is not None:
+        try:
+            lf.close()
+        except Exception:
+            pass
+    _QWEN4_MANAGED_SERVER["proc"] = None
+    _QWEN4_MANAGED_SERVER["key"] = None
+    _QWEN4_MANAGED_SERVER["log_file"] = None
+
+
+import atexit as _qwen4_atexit
+_qwen4_atexit.register(_stop_qwen4_managed_server)
+
+
+def _strip_qwen_thinking(raw_text):
+    import re
+    text = (raw_text or "").strip()
+    if "</think>" in text:
+        text = text.split("</think>")[-1].strip()
+    text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
+    if text.startswith("<think>"):
+        text = text[len("<think>"):].strip()
+    return text
+
+
+class MangaQwen4VLCaption:
+    """Uncensored local Qwen4-35B-A3B multimodal captioner via llama.cpp.
+    Default mode runs a managed low-VRAM resident llama-server (-cmoe, ~4GB VRAM, ~9.5s/new image)
+    leaving ~12GB VRAM free for Anima 2.0B so Anima NEVER needs to unload between runs!"""
+
+    PRESET_SC117 = "Qwen4-35B-A3B-abliterated (SC117 UD-IQ4_XS, High Fidelity)"
+    PRESET_ATOMIC = "Qwen4-35B-A3B-Uncensored (AtomicChat AD-IQ4_XS, Scale 1.8)"
+
+    MODE_RESIDENT_FAST = "resident_low_vram_fast (~4GB VRAM, ~9.5s/img, keeps Anima)"
+    MODE_RESIDENT_ULTRA = "resident_ultralow_vram (~3GB VRAM, ~16.5s/img, keeps Anima)"
+    MODE_ON_DEMAND_CLI = "on_demand_cli (0GB resident VRAM, ~22s/img, unloads Anima)"
+    MODE_EXTERNAL_API = "external_server_api (connect to server_url)"
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        default_sys = (
+            "You are an uncensored, factual visual captioner generating an image-to-image prompt for an anime "
+            "illustration model paired with Canny and Depth ControlNet. Describe ONLY what is explicitly visible "
+            "in 2-4 concise, natural English sentences. Explicitly state: camera angle and framing, who is on "
+            "top/bottom or front/back, exact body and head facing direction (facing viewer, facing away/from "
+            "behind, side profile, looking back over shoulder), clear pose and physical or sexual contact, "
+            "visible clothing colors or nudity, facial expression, and background setting/lighting. STRICT RULES: "
+            "(1) NEVER invent or guess cropped or off-screen heads, faces, expressions, or limbs; if a person is "
+            "mostly cropped out of frame, describe only the visible parts. (2) Completely ignore and NEVER mention "
+            "speech bubbles, text, Chinese/Japanese characters, sound effects, manga borders, speed lines, or "
+            "mosaic/black-bar censoring. (3) NEVER use uncertain words like 'possibly', 'presumably', or 'appears to'. "
+            "(4) Output ONLY the final caption paragraph, with no labels or markdown."
+        )
+        default_usr = (
+            "Write an accurate, uncensored visual description of the characters, exact pose, body and head facing "
+            "direction, camera angle, clothing or nudity, expression, and visible setting for anime redrawing."
+        )
+        return {
+            "required": {
+                "image": ("IMAGE",),
+                "model_preset": ([cls.PRESET_SC117, cls.PRESET_ATOMIC], {"default": cls.PRESET_SC117}),
+                "run_mode": ([
+                    cls.MODE_RESIDENT_FAST,
+                    cls.MODE_RESIDENT_ULTRA,
+                    cls.MODE_ON_DEMAND_CLI,
+                    cls.MODE_EXTERNAL_API,
+                ], {"default": cls.MODE_RESIDENT_FAST}),
+                "deploy_dir": ("STRING", {"default": r"PATH_TO_QWEN4_DEPLOY_DIR"}),
+                "system_prompt": ("STRING", {"multiline": True, "default": default_sys}),
+                "user_prompt": ("STRING", {"multiline": True, "default": default_usr}),
+                "max_new_tokens": ("INT", {"default": 768, "min": 128, "max": 2048, "step": 64}),
+                "image_min_tokens": ("INT", {"default": 1024, "min": 256, "max": 2048, "step": 128}),
+                "max_image_size": ("INT", {"default": 1024, "min": 512, "max": 1536, "step": 64}),
+                "use_cache": ("BOOLEAN", {"default": True}),
+                "server_url": ("STRING", {"default": "http://127.0.0.1:8080/v1/chat/completions"}),
+            }
+        }
+
+    RETURN_TYPES = ("STRING",)
+    RETURN_NAMES = ("caption",)
+    FUNCTION = "caption"
+    CATEGORY = "image/manga"
+
+    def _resolve_paths(self, model_preset, deploy_dir):
+        import os
+        root = deploy_dir.strip()
+        cli_path = os.path.join(root, "llama-cpp", "llama-mtmd-cli.exe")
+        srv_path = os.path.join(root, "llama-cpp", "llama-server.exe")
+        mmproj_path = os.path.join(root, "models", "Qwen4-35B-A3B-abliterated-UD-GGUF", "mmproj-BF16.gguf")
+        if model_preset == self.PRESET_ATOMIC:
+            model_path = os.path.join(
+                root, "models", "AtomicChat-Qwen4-35B-A3B-Uncensored-GGUF",
+                "Qwen4-35B-A3B-Uncensored-AD-IQ4_XS.gguf",
+            )
+            ncmoe, moe_cache = "28", "3584"
+        else:
+            model_path = os.path.join(
+                root, "models", "Qwen4-35B-A3B-abliterated-UD-GGUF", "UD-IQ4_XS",
+                "Qwen4-35B-A3B-abliterated-UD-IQ4_XS-00001-of-00002.gguf",
+            )
+            ncmoe, moe_cache = "22", "2816"
+        return cli_path, srv_path, model_path, mmproj_path, ncmoe, moe_cache
+
+    def _free_comfy_vram(self):
+        import gc
+        import comfy.model_management as mm
+        if _UNCENSORED_VL_CACHE:
+            _UNCENSORED_VL_CACHE.clear()
+        for k, (proc, mdl) in list(_DEPTH_V2_CACHE.items()):
+            try:
+                mdl.to("cpu")
+            except Exception:
+                pass
+        gc.collect()
+        mm.unload_all_models()
+        mm.soft_empty_cache()
+
+    def _ensure_resident_server(self, model_preset, run_mode, deploy_dir, image_min_tokens):
+        import os
+        import subprocess
+        import tempfile
+        import time
+        import urllib.request
+
+        _, srv_path, model_path, mmproj_path, _, _ = self._resolve_paths(model_preset, deploy_dir)
+        for label, path in [("llama-server.exe", srv_path), ("model GGUF", model_path), ("mmproj-BF16.gguf", mmproj_path)]:
+            if not os.path.isfile(path):
+                raise FileNotFoundError(f"MangaQwen4VLCaption: missing {label} at {path}")
+
+        mmproj_on_cpu = (run_mode == self.MODE_RESIDENT_ULTRA)
+        key = (model_path, mmproj_path, int(image_min_tokens), mmproj_on_cpu)
+        port = _QWEN4_MANAGED_SERVER["port"]
+        health_url = f"http://127.0.0.1:{port}/health"
+        api_url = f"http://127.0.0.1:{port}/v1/chat/completions"
+
+        with _get_qwen4_lock():
+            proc = _QWEN4_MANAGED_SERVER.get("proc")
+            if proc is not None and proc.poll() is None and _QWEN4_MANAGED_SERVER.get("key") == key:
+                try:
+                    with urllib.request.urlopen(health_url, timeout=2) as r:
+                        if r.status == 200:
+                            return api_url
+                except Exception:
+                    pass
+
+            _stop_qwen4_managed_server()
+
+            # Only free ComfyUI VRAM ONCE during initial server startup if free VRAM is below needed headroom
+            need_gb = 3.8 if mmproj_on_cpu else 5.2
+            try:
+                if torch.cuda.is_available():
+                    free_b, _ = torch.cuda.mem_get_info()
+                    if free_b < need_gb * (1024 ** 3):
+                        logging.info(
+                            "MangaQwen4VLCaption: free VRAM %.2f GB < %.1f GB for resident server startup; clearing cache once...",
+                            free_b / (1024 ** 3), need_gb,
+                        )
+                        self._free_comfy_vram()
+            except Exception:
+                pass
+
+            cmd = [
+                srv_path,
+                "-m", model_path,
+                "--mmproj", mmproj_path,
+                "--no-warmup",
+                "--jinja",
+                "--image-min-tokens", str(int(image_min_tokens)),
+                "-ot", "per_layer_token_embd=CPU",
+                "-lm", "mmap",
+                "-lzm", "on",
+                "--fit", "off",
+                "-ngl", "99",
+                "-cmoe",
+                "-c", "4096",
+                "-np", "1",
+                "-b", "2048",
+                "-ub", "512",
+                "-fa", "on",
+                "-ctk", "q8_0",
+                "-ctv", "q8_0",
+                "-t", "8",
+                "--spec-type", "draft-mtp",
+                "--spec-draft-n-max", "2",
+                "--host", "127.0.0.1",
+                "--port", str(port),
+            ]
+            if mmproj_on_cpu:
+                cmd.append("--no-mmproj-offload")
+
+            log_path = os.path.join(tempfile.gettempdir(), "comfy_qwen4_resident.log")
+            log_f = open(log_path, "w", encoding="utf-8", errors="replace")
+            kwargs = {}
+            if hasattr(subprocess, "CREATE_NO_WINDOW"):
+                kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+            logging.info("MangaQwen4VLCaption: starting resident low-VRAM server (%s, port=%d)...", run_mode, port)
+            t0 = time.time()
+            proc = subprocess.Popen(cmd, stdout=log_f, stderr=log_f, **kwargs)
+            _QWEN4_MANAGED_SERVER["proc"] = proc
+            _QWEN4_MANAGED_SERVER["key"] = key
+            _QWEN4_MANAGED_SERVER["log_file"] = log_f
+
+            for _ in range(180):
+                if proc.poll() is not None:
+                    log_f.flush()
+                    try:
+                        with open(log_path, "r", encoding="utf-8", errors="replace") as rf:
+                            tail = rf.read()[-800:]
+                    except Exception:
+                        tail = ""
+                    _stop_qwen4_managed_server()
+                    raise RuntimeError(f"MangaQwen4VLCaption resident server exited (code {proc.returncode}): {tail}")
+                try:
+                    with urllib.request.urlopen(health_url, timeout=2) as r:
+                        if r.status == 200:
+                            logging.info("MangaQwen4VLCaption: resident server ready in %.1fs (port %d).", time.time() - t0, port)
+                            return api_url
+                except Exception:
+                    time.sleep(0.5)
+
+            _stop_qwen4_managed_server()
+            raise RuntimeError("MangaQwen4VLCaption: timed out waiting for resident server startup.")
+
+    def _call_server_api(self, pil_img, server_url, system_prompt, user_prompt, max_new_tokens):
+        import base64
+        import io
+        import json
+        import urllib.request
+
+        buf = io.BytesIO()
+        pil_img.save(buf, format="PNG")
+        b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+
+        messages = []
+        if system_prompt.strip():
+            messages.append({"role": "system", "content": system_prompt.strip()})
+        messages.append({
+            "role": "user",
+            "content": [
+                {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}},
+                {"type": "text", "text": user_prompt.strip() or "Describe this image accurately in English."},
+            ],
+        })
+        payload = json.dumps({
+            "messages": messages,
+            "temperature": 0.1,
+            "max_tokens": int(max_new_tokens),
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            server_url.strip(),
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=180) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        content = data["choices"][0]["message"].get("content", "")
+        return _strip_qwen_thinking(content)
+
+    def _run_mtmd_cli(self, pil_img, model_preset, deploy_dir, system_prompt, user_prompt,
+                      max_new_tokens, image_min_tokens):
+        import os
+        import subprocess
+        import tempfile
+
+        cli_path, _, model_path, mmproj_path, ncmoe, moe_cache = self._resolve_paths(model_preset, deploy_dir)
+        for label, path in [("llama-mtmd-cli.exe", cli_path), ("model GGUF", model_path), ("mmproj-BF16.gguf", mmproj_path)]:
+            if not os.path.isfile(path):
+                raise FileNotFoundError(f"MangaQwen4VLCaption: missing {label} at {path}")
+
+        _stop_qwen4_managed_server()
+        self._free_comfy_vram()
+
+        tmp_fd, tmp_img = tempfile.mkstemp(prefix="qwen4_vl_", suffix=".png")
+        os.close(tmp_fd)
+        try:
+            pil_img.save(tmp_img, format="PNG")
+            cmd = [
+                cli_path,
+                "-m", model_path,
+                "--mmproj", mmproj_path,
+                "--no-mmproj-offload",
+                "--no-warmup",
+                "--image-min-tokens", str(int(image_min_tokens)),
+                "--jinja",
+                "-ot", "per_layer_token_embd=CPU",
+                "-lm", "mmap",
+                "-lzm", "on",
+                "--fit", "off",
+                "-ngl", "99",
+                "-ncmoe", ncmoe,
+                "--moe-cache-mib", moe_cache,
+                "--moe-cache-cpu-share", "0.95",
+                "-c", "4096",
+                "-b", "2048",
+                "-ub", "512",
+                "-fa", "on",
+                "-ctk", "q8_0",
+                "-ctv", "q8_0",
+                "-t", "8",
+                "--temp", "0.1",
+                "-n", str(int(max_new_tokens)),
+                "-sys", system_prompt.strip(),
+                "--image", tmp_img,
+                "-p", user_prompt.strip() or "Describe this image accurately in English.",
+            ]
+            kwargs = {}
+            if hasattr(subprocess, "CREATE_NO_WINDOW"):
+                kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+            logging.info("MangaQwen4VLCaption: running CLI %s (ncmoe=%s, min_tokens=%d)...", model_preset, ncmoe, int(image_min_tokens))
+            res = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=300,
+                **kwargs,
+            )
+            if res.returncode != 0:
+                tail = (res.stderr or "")[-600:]
+                raise RuntimeError(f"MangaQwen4VLCaption failed (exit {res.returncode}): {tail}")
+            return _strip_qwen_thinking(res.stdout)
+        finally:
+            try:
+                os.remove(tmp_img)
+            except OSError:
+                pass
+
+    def caption(self, image, model_preset, run_mode, deploy_dir, system_prompt, user_prompt,
+                max_new_tokens, image_min_tokens, max_image_size, use_cache, server_url):
+        import hashlib
+        import time
+        from PIL import Image
+
+        img_np = (image[0].detach().cpu().numpy() * 255.0).clip(0, 255).astype(np.uint8)
+        pil_img = Image.fromarray(img_np, mode="RGB")
+        pil_img.thumbnail((int(max_image_size), int(max_image_size)), Image.LANCZOS)
+
+        sig = hashlib.sha1(
+            pil_img.tobytes()
+            + f"|{model_preset}|{system_prompt}|{user_prompt}|{max_new_tokens}|{image_min_tokens}|{max_image_size}".encode("utf-8")
+        ).hexdigest()
+        if use_cache and sig in _QWEN4_VL_CAPTION_CACHE:
+            cached = _QWEN4_VL_CAPTION_CACHE[sig]
+            logging.info("MangaQwen4VLCaption: cache hit (%d chars).", len(cached))
+            return (cached,)
+
+        t0 = time.time()
+        if run_mode == self.MODE_EXTERNAL_API:
+            text = self._call_server_api(pil_img, server_url, system_prompt, user_prompt, max_new_tokens)
+        elif run_mode in (self.MODE_RESIDENT_FAST, self.MODE_RESIDENT_ULTRA):
+            api_url = self._ensure_resident_server(model_preset, run_mode, deploy_dir, image_min_tokens)
+            text = self._call_server_api(pil_img, api_url, system_prompt, user_prompt, max_new_tokens)
+        else:
+            text = self._run_mtmd_cli(
+                pil_img, model_preset, deploy_dir, system_prompt, user_prompt,
+                max_new_tokens, image_min_tokens,
+            )
+
+        if len(_QWEN4_VL_CAPTION_CACHE) > 256:
+            _QWEN4_VL_CAPTION_CACHE.clear()
+        _QWEN4_VL_CAPTION_CACHE[sig] = text
+        logging.info("MangaQwen4VLCaption: done in %.1fs (%s) -> %s", time.time() - t0, run_mode, text[:260])
+        return (text,)
+
+
+_QWEN4_V13_ROUTER_CACHE = {}
+_V13_ROUTER_CACHE_VERSION = "v13_fh2"
+
+
+def _resolve_v13_cache_root(cache_dir="", source_file_path=""):
+    import folder_paths
+    c = (cache_dir or "").strip()
+    if c:
+        return c
+    sf = (source_file_path or "").strip()
+    if sf:
+        parent = os.path.dirname(sf)
+        if parent:
+            return os.path.join(parent, ".v13_cache")
+    return os.path.join(folder_paths.get_output_directory(), ".v13_cache")
+
+
+def _panel_sha1_from_tensor(image):
+    import hashlib
+    arr = (image[0, :, :, :3].detach().cpu().numpy().clip(0, 1) * 255.0).astype(np.uint8)
+    h, w = arr.shape[:2]
+    # Fast deterministic content hash (dimensions + full RGB bytes)
+    return hashlib.sha1(f"{w}x{h}|".encode("ascii") + arr.tobytes()).hexdigest()
+
+
+def _flatten_str(val):
+    if val is None:
+        return ""
+    if isinstance(val, list):
+        return ", ".join(str(x).strip() for x in val if str(x).strip())
+    return str(val).strip()
+
+
+def _box_iou_norm(a, b):
+    ix1, iy1 = max(a[0], b[0]), max(a[1], b[1])
+    ix2, iy2 = min(a[2], b[2]), min(a[3], b[3])
+    iw, ih = max(0.0, ix2 - ix1), max(0.0, iy2 - iy1)
+    inter = iw * ih
+    ua = max(0.0, a[2] - a[0]) * max(0.0, a[3] - a[1]) + max(0.0, b[2] - b[0]) * max(0.0, b[3] - b[1]) - inter
+    return inter / ua if ua > 1e-6 else 0.0
+
+
+class MangaQwen4GenderRouter(MangaQwen4VLCaption):
+    """V13 1v1 Manga Panel & Face Gender Router using local Qwen4-35B-A3B.
+
+    Classifies each panel into FEMALE_ONLY / MALE_ONLY / BOTH / NO_CHAR, extracts
+    factual clothing state + separate female/male facial expressions, builds both
+    Stage 1 (NoctQA/Qwen-2.1) clothing-faithful prompt and Stage 2/3 prompts
+    (SDXL booru tags OR fluent Anima natural language), and pre-classifies YOLO
+    face crops on BOTH panels while Qwen4 is hot in memory.
+    """
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "image": ("IMAGE",),
+                "prompt_style": (["sdxl_booru", "anima_natural"], {"default": "sdxl_booru"}),
+                "faceless_male_mode": ("BOOLEAN", {"default": True}),
+                "model_preset": (
+                    [cls.PRESET_SC117, cls.PRESET_ATOMIC],
+                    {"default": cls.PRESET_SC117},
+                ),
+                "run_mode": (
+                    [
+                        cls.MODE_RESIDENT_FAST,
+                        cls.MODE_RESIDENT_ULTRA,
+                        cls.MODE_ON_DEMAND_CLI,
+                        cls.MODE_EXTERNAL_API,
+                    ],
+                    {"default": cls.MODE_RESIDENT_FAST},
+                ),
+                "deploy_dir": (
+                    "STRING",
+                    {"default": r"PATH_TO_QWEN4_DEPLOY_DIR"},
+                ),
+                "female_prefix": (
+                    "STRING",
+                    {
+                        "multiline": True,
+                        "default": (
+                            "1girl, solo, "
+                            "masterpiece, best quality, absurdres, highres, very aesthetic, detailed eyes, "
+                            "soft warm skin shading, shiny glossy skin, huge breasts, plumpy body"
+                        ),
+                    },
+                ),
+                "male_prefix": (
+                    "STRING",
+                    {
+                        "multiline": True,
+                        "default": (
+                            "1boy, male focus, young man, masculine anime face, short dark hair, "
+                            "masterpiece, best quality, absurdres, highres, very aesthetic, clean anime lineart, detailed shading"
+                        ),
+                    },
+                ),
+                "both_prefix": (
+                    "STRING",
+                    {
+                        "multiline": True,
+                        "default": (
+                            "1boy, 1girl, couple, masterpiece, best quality, absurdres, highres, "
+                            "very aesthetic, delicate colored lineart, soft warm painterly skin shading, glossy highlights, detailed eyes"
+                        ),
+                    },
+                ),
+                "no_char_prefix": (
+                    "STRING",
+                    {
+                        "multiline": True,
+                        "default": "no humans, masterpiece, best quality, absurdres, highres, very aesthetic, detailed background",
+                    },
+                ),
+                "base_negative": (
+                    "STRING",
+                    {
+                        "multiline": True,
+                        "default": (
+                            "earrings, safe_neg, bad quality, worst quality, worst detail, sketch, censor, "
+                            "score_5, score_4, score_3_down, ugly, poorly drawn face, blurry, blurry face, "
+                            "blurry eyes, poorly drawn eyes, patreon, artist name, borders, toolbars, hands, "
+                            "english text, text, text bubble, monochrome, mosaic censorship, censored, greyscale, bar censor"
+                        ),
+                    },
+                ),
+                "female_denoise": ("FLOAT", {"default": 0.40, "min": 0.10, "max": 0.80, "step": 0.01}),
+                "male_denoise": ("FLOAT", {"default": 0.34, "min": 0.10, "max": 0.80, "step": 0.01}),
+                "both_denoise": ("FLOAT", {"default": 0.40, "min": 0.10, "max": 0.80, "step": 0.01}),
+                "no_char_denoise": ("FLOAT", {"default": 0.34, "min": 0.10, "max": 0.80, "step": 0.01}),
+                "face_model": ("STRING", {"default": "face_yolov8m.pt"}),
+                "face_confidence": ("FLOAT", {"default": 0.25, "min": 0.05, "max": 0.90, "step": 0.05}),
+                "image_min_tokens": ("INT", {"default": 512, "min": 256, "max": 1536, "step": 128}),
+                "max_image_size": ("INT", {"default": 896, "min": 512, "max": 1536, "step": 64}),
+                "use_cache": ("BOOLEAN", {"default": True}),
+                "server_url": ("STRING", {"default": "http://127.0.0.1:8080/v1/chat/completions"}),
+            },
+            "optional": {
+                "cache_dir": ("STRING", {"default": ""}),
+                "source_file_path": ("STRING", {"forceInput": True}),
+            },
+        }
+
+    RETURN_TYPES = (
+        "STRING", "STRING", "STRING", "STRING",
+        "STRING", "STRING", "STRING",
+        "FLOAT", "BOOLEAN", "STRING", "STRING",
+    )
+    RETURN_NAMES = (
+        "panel_type", "stage1_prompt", "global_positive", "global_negative",
+        "female_face_pos", "male_face_pos", "male_face_neg",
+        "stage2_denoise", "use_female_lora", "face_gender_map", "debug_info",
+    )
+    FUNCTION = "route"
+    CATEGORY = "image/manga"
+
+    def _call_router_api(self, pil_img, server_url, system_prompt, user_prompt, max_new_tokens, json_mode=False):
+        import base64
+        import io
+        import json
+        import urllib.request
+
+        buf = io.BytesIO()
+        pil_img.convert("RGB").save(buf, format="JPEG", quality=90)
+        b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+
+        messages = []
+        if system_prompt.strip():
+            messages.append({"role": "system", "content": system_prompt.strip()})
+        messages.append({
+            "role": "user",
+            "content": [
+                {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+                {"type": "text", "text": user_prompt.strip()},
+            ],
+        })
+        body = {
+            "messages": messages,
+            "temperature": 0.05,
+            "top_p": 0.9,
+            "max_tokens": int(max_new_tokens),
+            "chat_template_kwargs": {"enable_thinking": False},
+        }
+        if json_mode:
+            body["response_format"] = {"type": "json_object"}
+
+        req = urllib.request.Request(
+            server_url.strip(),
+            data=json.dumps(body).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=180) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        msg = data["choices"][0]["message"]
+        content = msg.get("content", "") or ""
+        return _strip_qwen_thinking(content)
+
+    def _run_qwen(self, pil_img, model_preset, run_mode, deploy_dir, image_min_tokens, server_url, sys_p, usr_p, max_tokens, json_mode=False):
+        if run_mode == self.MODE_EXTERNAL_API:
+            return self._call_router_api(pil_img, server_url, sys_p, usr_p, max_tokens, json_mode=json_mode)
+        elif run_mode in (self.MODE_RESIDENT_FAST, self.MODE_RESIDENT_ULTRA):
+            api_url = self._ensure_resident_server(model_preset, run_mode, deploy_dir, image_min_tokens)
+            return self._call_router_api(pil_img, api_url, sys_p, usr_p, max_tokens, json_mode=json_mode)
+        else:
+            return self._run_mtmd_cli(pil_img, model_preset, deploy_dir, sys_p, usr_p, max_tokens, image_min_tokens)
+
+    def route(
+        self, image, prompt_style, faceless_male_mode, model_preset, run_mode, deploy_dir,
+        female_prefix, male_prefix, both_prefix, no_char_prefix, base_negative,
+        female_denoise, male_denoise, both_denoise, no_char_denoise,
+        face_model, face_confidence, image_min_tokens, max_image_size, use_cache, server_url,
+        cache_dir="", source_file_path="",
+    ):
+        import hashlib
+        import json
+        import re
+        import time
+        from PIL import Image
+
+        img_np = (image[0].detach().cpu().numpy() * 255.0).clip(0, 255).astype(np.uint8)
+        full_h, full_w = img_np.shape[:2]
+        pil_full = Image.fromarray(img_np, mode="RGB")
+        pil_qwen = pil_full.copy()
+        pil_qwen.thumbnail((int(max_image_size), int(max_image_size)), Image.LANCZOS)
+
+        sig = hashlib.sha1(
+            pil_qwen.tobytes()
+            + f"|{_V13_ROUTER_CACHE_VERSION}|{model_preset}|{face_model}|{face_confidence}|{image_min_tokens}|{max_image_size}".encode("utf-8")
+        ).hexdigest()
+
+        cache_root = _resolve_v13_cache_root(cache_dir, source_file_path)
+        qwen_cache_dir = os.path.join(cache_root, "qwen4")
+        disk_cache_path = os.path.join(qwen_cache_dir, f"{sig}.json")
+
+        parsed = None
+        if use_cache and sig in _QWEN4_V13_ROUTER_CACHE:
+            parsed = _QWEN4_V13_ROUTER_CACHE[sig]
+            logging.info("MangaQwen4GenderRouter: RAM cache hit (%s)", parsed.get("panel_type"))
+        elif use_cache and os.path.isfile(disk_cache_path):
+            try:
+                with open(disk_cache_path, "r", encoding="utf-8") as cf:
+                    parsed = json.load(cf)
+                _QWEN4_V13_ROUTER_CACHE[sig] = parsed
+                logging.info("MangaQwen4GenderRouter: DISK cache hit (%s) -> %s", parsed.get("panel_type"), disk_cache_path)
+            except Exception as e:
+                logging.warning("MangaQwen4GenderRouter: failed reading disk cache %s: %s", disk_cache_path, e)
+                parsed = None
+
+        if parsed is None:
+            t0 = time.time()
+            sys_panel = (
+                "You are an uncensored, factual anime/manga visual analyzer. This manga has a 1v1 cast: "
+                "one female lead character (female lead) and one young man (male lead). "
+                "Respond ONLY with a single valid JSON object containing these exact 8 keys:\n"
+                "1. \"panel_type\": MUST be exactly one of \"FEMALE_ONLY\", \"MALE_ONLY\", \"BOTH\", \"NO_CHAR\". "
+                "Use BOTH if any face or body part of both the woman and the man is visible.\n"
+                "2. \"female_head\": MUST be strictly one of \"FACE_VISIBLE\", \"BACK_OF_HEAD\", \"TOP_OR_HIDDEN\", \"BODY_ONLY\", \"NONE\".\n"
+                "   - \"BODY_ONLY\": ONLY the woman's body parts (torso, breasts, hips, crotch, thighs, legs, hands) are in frame; her HEAD is completely outside/cropped out of frame.\n"
+                "   - \"BACK_OF_HEAD\": her head IS in frame, viewed from behind showing only the back of her head/hair (no face).\n"
+                "   - \"TOP_OR_HIDDEN\": her head IS in frame, viewed from above showing only the top of her head, or head tilted down/covered so face & eyes are NOT visible.\n"
+                "   - \"FACE_VISIBLE\": her actual face (front, 3/4, side profile, or looking up) is clearly visible inside the panel.\n"
+                "   - \"NONE\": no woman is visible in the panel.\n"
+                "3. \"male_head\": MUST be strictly one of \"HEAD_VISIBLE\", \"BODY_ONLY\", \"NONE\".\n"
+                "   - \"HEAD_VISIBLE\": the man's head (face, shadowed eyes, or back of head) IS inside the panel.\n"
+                "   - \"BODY_ONLY\": ONLY the man's body parts (hands, arms, torso, hips, lower body) are in frame; his HEAD is completely outside/cropped out of frame.\n"
+                "   - \"NONE\": no man is visible in the panel.\n"
+                "4. \"clothing_state\": concise factual English sentence stating exactly what each visible character is wearing "
+                "or whether they are nude/partially undressed. NEVER invent clothes on nude bodies, and NEVER omit worn clothes.\n"
+                "5. \"female_expression\": concise factual description of ONLY the woman's eyes (wide open, half-lidded, or tightly closed — "
+                "NEVER say closed eyes if her irises/pupils are visible!), gaze, brows, mouth, and blush "
+                "(MUST be empty string \"\" unless female_head is FACE_VISIBLE!).\n"
+                "6. \"male_expression\": concise factual description of ONLY the man's eyes (or shadowed/hidden eyes), brows, and mouth "
+                "(MUST be empty string \"\" unless male_head is HEAD_VISIBLE!).\n"
+                "7. \"booru_tags\": 8-16 comma-separated booru tags for pose, camera angle (include head_out_of_frame if heads are cropped out, "
+                "from_behind/back_of_head if from behind), clothing/nudity, and background ONLY (no text/speech bubble tags).\n"
+                "8. \"natural_scene\": 2-3 fluent, vivid natural English sentences describing the exact framing (explicitly state if heads are "
+                "cropped out of frame or viewed from behind/above), pose, physical interaction, clothing or nudity, lighting, and background "
+                "without mentioning speech bubbles, text, or borders."
+            )
+            raw = self._run_qwen(
+                pil_qwen, model_preset, run_mode, deploy_dir, image_min_tokens, server_url,
+                sys_panel, "Analyze this manga panel and output ONLY the JSON object.", 512, json_mode=True,
+            )
+            obj = {}
+            m = re.search(r"\{.*\}", raw, flags=re.S)
+            if m:
+                try:
+                    obj = json.loads(m.group(0))
+                except Exception:
+                    obj = {}
+            if not obj:
+                logging.warning("MangaQwen4GenderRouter: JSON parse failed! raw=%r", raw[:300])
+
+            ptype = _flatten_str(obj.get("panel_type", "")).upper()
+            if ptype not in ("FEMALE_ONLY", "MALE_ONLY", "BOTH", "NO_CHAR"):
+                ptype = "FEMALE_ONLY" if not obj else "BOTH"
+
+            fhead = _flatten_str(obj.get("female_head", obj.get("female_view", ""))).upper()
+            if ptype in ("MALE_ONLY", "NO_CHAR"):
+                fhead = "NONE"
+            elif fhead not in ("FACE_VISIBLE", "BACK_OF_HEAD", "TOP_OR_HIDDEN", "BODY_ONLY"):
+                fhead = "FACE_VISIBLE"
+
+            mhead = _flatten_str(obj.get("male_head", "")).upper()
+            if ptype in ("FEMALE_ONLY", "NO_CHAR"):
+                mhead = "NONE"
+            elif mhead not in ("HEAD_VISIBLE", "BODY_ONLY"):
+                mhead = "HEAD_VISIBLE"
+
+            clothing_state = _flatten_str(obj.get("clothing_state", ""))
+            fem_expr = _flatten_str(obj.get("female_expression", ""))
+            male_expr = _flatten_str(obj.get("male_expression", ""))
+            booru_tags = _flatten_str(obj.get("booru_tags", ""))
+            natural_scene = _flatten_str(obj.get("natural_scene", ""))
+
+            # Pre-detect faces via YOLO BEFORE finalizing self-consistency guards
+            try:
+                boxes = detect_faces(image, face_model, float(face_confidence))
+            except Exception as e:
+                logging.warning("MangaQwen4GenderRouter: face detection failed: %s", e)
+                boxes = []
+
+            # Self-consistency guards for female_head (catches body-only close-ups & back/top views even if Qwen4 slips)
+            f_check_str = f"{fem_expr} {booru_tags} {natural_scene}".lower()
+            if fhead == "FACE_VISIBLE" and ptype in ("FEMALE_ONLY", "BOTH"):
+                if not fem_expr and len(boxes) == 0:
+                    # Empty expression AND 0 YOLO faces -> face is definitely NOT visible!
+                    if any(kw in f_check_str for kw in ("from_behind", "back_of_head", "viewed from behind", "back of her head")):
+                        fhead = "BACK_OF_HEAD"
+                    elif any(kw in f_check_str for kw in ("top of head", "top of her head", "hair", "head down")):
+                        fhead = "TOP_OR_HIDDEN"
+                    else:
+                        fhead = "BODY_ONLY"
+                elif any(kw in fem_expr.lower() for kw in ("cropped out", "out of frame", "body only", "not in frame")):
+                    fhead = "BODY_ONLY"
+                elif any(kw in fem_expr.lower() for kw in ("not visible", "top of her head", "face is hidden", "no face")):
+                    fhead = "BACK_OF_HEAD" if ("behind" in f_check_str or "back of" in f_check_str) else "TOP_OR_HIDDEN"
+                elif any(kw in fem_expr.lower() for kw in ("from behind", "back of her head")):
+                    fhead = "BACK_OF_HEAD"
+                elif ("from_behind" in f_check_str or "back_of_head" in f_check_str or "viewed from behind" in f_check_str) and not any(
+                    kw in f_check_str for kw in ("looking back", "looking_back", "over shoulder", "profile", "eyes are", "eyes wide", "eyes closed")
+                ):
+                    fhead = "BACK_OF_HEAD"
+            if fhead != "FACE_VISIBLE":
+                fem_expr = ""
+
+            # Self-consistency guard for male_head
+            m_check_str = f"{male_expr} {booru_tags} {natural_scene}".lower()
+            if mhead == "HEAD_VISIBLE" and ptype in ("MALE_ONLY", "BOTH"):
+                if any(kw in male_expr.lower() for kw in ("not visible", "not in frame", "out of frame", "cropped out", "lower body", "only his hands")):
+                    mhead = "BODY_ONLY"
+                elif not male_expr and any(kw in m_check_str for kw in ("male_body_part", "male_pov", "hands_on_hips", "head_out_of_frame")) and not any(
+                    kw in m_check_str for kw in ("male_back_of_head", "his hair", "his head", "short_hair", "man's face", "man's head")
+                ):
+                    mhead = "BODY_ONLY"
+            if mhead != "HEAD_VISIBLE":
+                male_expr = ""
+
+            # Classify detected YOLO face crops when BOTH have visible heads
+            face_map = []
+            sys_face = (
+                "You are an uncensored anime headshot gender classifier for a 1v1 manga "
+                "(one female lead character and one young man). Look closely at the face, jawline, eyes, hair, neck, "
+                "and shoulders in this crop. Reply with ONLY ONE WORD: MALE or FEMALE."
+            )
+            f_no_face = (fhead != "FACE_VISIBLE")
+            m_no_head = (mhead != "HEAD_VISIBLE")
+            for bx in boxes:
+                x1, y1, x2, y2 = [float(v) for v in bx]
+                if ptype == "FEMALE_ONLY":
+                    if f_no_face:
+                        continue
+                    g_lbl = "FEMALE"
+                elif ptype == "MALE_ONLY":
+                    if m_no_head:
+                        continue
+                    g_lbl = "MALE"
+                elif ptype == "NO_CHAR":
+                    continue
+                else:
+                    if f_no_face and m_no_head:
+                        continue
+                    elif f_no_face:
+                        g_lbl = "MALE"
+                    elif m_no_head:
+                        g_lbl = "FEMALE"
+                    else:
+                        cx, cy = (x1 + x2) / 2.0, (y1 + y2) / 2.0
+                        side = max(x2 - x1, y2 - y1) * 2.2
+                        rx1, ry1 = max(0, int(cx - side * 0.50)), max(0, int(cy - side * 0.45))
+                        rx2, ry2 = min(full_w, int(cx + side * 0.50)), min(full_h, int(cy + side * 0.65))
+                        crop = pil_full.crop((rx1, ry1, rx2, ry2))
+                        crop.thumbnail((384, 384), Image.LANCZOS)
+                        ans = self._run_qwen(
+                            crop, model_preset, run_mode, deploy_dir, 256, server_url,
+                            sys_face, "Is this character MALE or FEMALE?", 8,
+                        ).upper()
+                        g_lbl = "MALE" if ("MALE" in ans and "FEMALE" not in ans) else "FEMALE"
+                face_map.append({
+                    "norm_box": [x1 / max(1, full_w), y1 / max(1, full_h), x2 / max(1, full_w), y2 / max(1, full_h)],
+                    "gender": g_lbl,
+                })
+
+            parsed = {
+                "panel_type": ptype,
+                "female_head": fhead,
+                "male_head": mhead,
+                "clothing_state": clothing_state,
+                "female_expression": fem_expr,
+                "male_expression": male_expr,
+                "booru_tags": booru_tags,
+                "natural_scene": natural_scene,
+                "face_map": face_map,
+            }
+            if len(_QWEN4_V13_ROUTER_CACHE) > 256:
+                _QWEN4_V13_ROUTER_CACHE.clear()
+            _QWEN4_V13_ROUTER_CACHE[sig] = parsed
+            if use_cache:
+                try:
+                    os.makedirs(qwen_cache_dir, exist_ok=True)
+                    tmp_p = disk_cache_path + ".tmp"
+                    with open(tmp_p, "w", encoding="utf-8") as cf:
+                        json.dump(parsed, cf, ensure_ascii=False, indent=2)
+                    os.replace(tmp_p, disk_cache_path)
+                except Exception as e:
+                    logging.warning("MangaQwen4GenderRouter: failed writing disk cache %s: %s", disk_cache_path, e)
+            logging.info(
+                "MangaQwen4GenderRouter: done in %.1fs -> %s | FHead=%s MHead=%s (faces=%d) | cloth=%s",
+                time.time() - t0, ptype, fhead, mhead, len(face_map), clothing_state[:100],
+            )
+
+        ptype = parsed["panel_type"]
+        fhead = parsed.get("female_head", parsed.get("female_view", "FACE_VISIBLE"))
+        mhead = parsed.get("male_head", "NONE" if ptype in ("FEMALE_ONLY", "NO_CHAR") else "HEAD_VISIBLE")
+        f_back = (fhead == "BACK_OF_HEAD")
+        f_top_hidden = (fhead == "TOP_OR_HIDDEN")
+        f_body_only = (fhead == "BODY_ONLY")
+        f_no_face = (fhead != "FACE_VISIBLE")
+        m_body_only = (mhead == "BODY_ONLY")
+        m_has_head = (mhead == "HEAD_VISIBLE")
+        all_body_only = (
+            (ptype == "FEMALE_ONLY" and f_body_only)
+            or (ptype == "MALE_ONLY" and m_body_only)
+            or (ptype == "BOTH" and f_body_only and m_body_only)
+        )
+
+        clothing_state = parsed["clothing_state"]
+        fem_expr = parsed["female_expression"]
+        male_expr = parsed["male_expression"]
+        booru_tags = parsed["booru_tags"]
+        natural_scene = parsed["natural_scene"]
+        face_map_payload = {
+            "skip_male": bool(faceless_male_mode or not m_has_head),
+            "skip_female": bool(f_no_face),
+            "faces": parsed["face_map"],
+        }
+        face_map_json = json.dumps(face_map_payload, ensure_ascii=False)
+
+        # Helper to strip eye/face/hair tags from prefixes when face/head is NOT visible
+        def _strip_head_tags(s, strip_hair=False):
+            s = re.sub(r",?\s*\(?detailed eyes\)?", "", s, flags=re.I)
+            s = re.sub(r",?\s*\(?black eyes\)?", "", s, flags=re.I)
+            s = re.sub(r",?\s*EyesHD", "", s, flags=re.I)
+            s = re.sub(r",?\s*with black eyes", "", s, flags=re.I)
+            s = re.sub(r",?\s*masculine anime face", "", s, flags=re.I)
+            s = re.sub(r",?\s*masculine jawline", "", s, flags=re.I)
+            if strip_hair:
+                s = re.sub(r",?\s*(?:short\s+)?(?:black|dark)\s+hair", "", s, flags=re.I)
+                s = re.sub(r",?\s*black-haired", "", s, flags=re.I)
+            return re.sub(r",\s*,+", ",", s).strip(" ,")
+
+        # Stage 1 prompt: clothing-faithful & framing/view-faithful for NoctQA_V1 / Qwen-2.1-UC
+        cloth_clause = f" Strictly match the exact clothing or nudity shown: {clothing_state}." if clothing_state else ""
+        view_clauses = []
+        if all_body_only:
+            view_clauses.append(
+                " CRITICAL: This is a body-part close-up where NO heads are inside the frame — strictly preserve the "
+                "exact cropped body framing and NEVER draw, squeeze in, or hallucinate any head, face, hair, or eyes."
+            )
+        else:
+            if f_body_only and ptype in ("FEMALE_ONLY", "BOTH"):
+                view_clauses.append(
+                    " CRITICAL: The woman's head is completely outside the frame (only her body parts are shown) — "
+                    "NEVER draw or squeeze in a female head, face, or eyes."
+                )
+            elif f_back and ptype in ("FEMALE_ONLY", "BOTH"):
+                view_clauses.append(
+                    " CRITICAL: The woman is viewed strictly from behind — show ONLY the back of her head and black hair "
+                    "facing away; NEVER turn her head around and NEVER draw a face, eyes, or nose on the back of her head."
+                )
+            elif f_top_hidden and ptype in ("FEMALE_ONLY", "BOTH"):
+                view_clauses.append(
+                    " CRITICAL: From this overhead/top-down or occluded angle, the woman's face and eyes are NOT visible "
+                    "(showing only the top of her black-haired head, head tilted down, or hidden) — "
+                    "strictly keep the exact camera angle and NEVER tilt her head up or draw a face or eyes."
+                )
+
+            if m_body_only and ptype in ("MALE_ONLY", "BOTH"):
+                view_clauses.append(
+                    " The man's head is completely outside the frame (only his body/hands are visible) — "
+                    "do NOT draw or invent a male head."
+                )
+            elif faceless_male_mode and m_has_head and ptype == "MALE_ONLY":
+                view_clauses.append(
+                    " Keep the male character strictly faceless with his eyes hidden beneath dark bangs and heavy "
+                    "upper-face shadow (classic faceless male protagonist — do NOT draw visible eyes on the man), "
+                    "while keeping his exact clothes unchanged."
+                )
+            elif faceless_male_mode and m_has_head and ptype == "BOTH":
+                if f_no_face:
+                    view_clauses.append(
+                        " Keep the male character faceless with eyes hidden by shadow/bangs, and keep both characters' exact clothes unchanged."
+                    )
+                else:
+                    view_clauses.append(
+                        " Keep ONLY the male character faceless with his eyes hidden beneath dark bangs and shadow "
+                        "(do NOT draw visible eyes on the man), while keeping the woman's eyes completely clear, unobstructed, "
+                        "and expressive, and keeping both characters' exact clothes unchanged."
+                    )
+
+        view_clause = "".join(view_clauses)
+        any_visible_face = (fhead == "FACE_VISIBLE") or (m_has_head and not faceless_male_mode)
+        expr_s1 = ", and vivid original facial expressions" if any_visible_face else ""
+        stage1_prompt = (
+            "A high-detail full-color anime illustration redrawing this manga panel with clean natural white-balanced lighting "
+            f"(no sepia or yellow tint), accurate human anatomy, soft painterly shading{expr_s1}. "
+            "Strictly preserve the exact pose, limb positions, body proportions, gender of each character, hairstyle, background, "
+            f"and composition.{cloth_clause}{view_clause}"
+        )
+
+        anti_female_neg = (
+            "1girl, girl, woman, female, milf, breasts, cleavage, lipstick, makeup, "
+            "long eyelashes, feminine face, feminine body, blushing heavily"
+        )
+        faceless_male_neg = ", visible eyes, detailed eyes, shiny eyes, blue eyes, pupils" if (faceless_male_mode and m_has_head) else ""
+        if all_body_only:
+            no_face_neg = ", head, face, eyes, nose, mouth, hair, portrait, looking at viewer"
+        elif f_body_only:
+            no_face_neg = ", female head, woman's face, eyes, looking at viewer, portrait"
+        elif f_no_face:
+            no_face_neg = ", facing viewer, looking back, looking at viewer, visible face, eyes, nose, mouth, front view of face"
+        else:
+            no_face_neg = ""
+        male_body_neg = ", head, face, eyes, nose, mouth, portrait" if m_body_only else ""
+
+        male_neg_full = f"{base_negative.strip()}, {anti_female_neg}{faceless_male_neg}{male_body_neg}"
+        female_neg_full = f"{base_negative.strip()}, crying, tears{no_face_neg}"
+
+        eff_female_prefix = _strip_head_tags(female_prefix, strip_hair=f_body_only) if f_no_face else female_prefix.strip()
+        eff_male_prefix = _strip_head_tags(male_prefix, strip_hair=True) if m_body_only else male_prefix.strip()
+        eff_both_prefix = _strip_head_tags(both_prefix, strip_hair=all_body_only) if (f_no_face or all_body_only) else both_prefix.strip()
+
+        if prompt_style == "anima_natural":
+            if all_body_only:
+                framing_nat = " Tight body-part close-up with all heads completely cropped out of frame; do not draw any head, face, or eyes."
+            elif f_body_only:
+                framing_nat = " The woman's head is completely cropped out of frame, showing only her body."
+            elif f_back:
+                framing_nat = " The woman is viewed strictly from behind, showing only the back of her black-haired head facing away with no visible face or eyes."
+            elif f_top_hidden:
+                framing_nat = " From this overhead or occluded angle, the woman's face and eyes are not visible, showing only the top of her black-haired head without turning toward the camera."
+            else:
+                framing_nat = ""
+
+            if m_body_only:
+                male_nat = " The man's head is completely out of frame, showing only his body or hands."
+            elif faceless_male_mode and m_has_head:
+                if ptype == "BOTH" and not f_no_face:
+                    male_nat = " Only the young man has his eyes hidden under bangs and shadow, while the woman's eyes remain completely clear and unobstructed."
+                else:
+                    male_nat = " The young man remains faceless with his eyes hidden under dark bangs and upper-face shadow, wearing his exact same clothes."
+            else:
+                male_nat = ""
+
+            if ptype == "FEMALE_ONLY":
+                expr_s = framing_nat if f_no_face else (f" Her facial expression clearly shows {fem_expr}." if fem_expr else "")
+                global_pos = f"{eff_female_prefix} {natural_scene}{expr_s}".strip()
+                global_neg = female_neg_full
+                s2_dn = float(female_denoise)
+                use_f_lora = True
+            elif ptype == "MALE_ONLY":
+                expr_s = "" if (faceless_male_mode or m_body_only) else (f" His facial expression clearly shows {male_expr}." if male_expr else "")
+                global_pos = f"{eff_male_prefix} {natural_scene}{male_nat}{expr_s}".strip()
+                global_neg = male_neg_full
+                s2_dn = float(male_denoise)
+                use_f_lora = False
+            elif ptype == "BOTH":
+                extra_nat = framing_nat if all_body_only else f"{framing_nat}{male_nat}"
+                global_pos = f"{eff_both_prefix} {natural_scene}{extra_nat}".strip()
+                global_neg = f"{base_negative.strip()}{no_face_neg}"
+                s2_dn = float(both_denoise)
+                use_f_lora = False
+            else:
+                global_pos = f"{no_char_prefix.strip()} {natural_scene}".strip()
+                global_neg = f"{base_negative.strip()}, 1girl, 1boy, person, face, woman, man"
+                s2_dn = float(no_char_denoise)
+                use_f_lora = False
+
+            f_expr_clause = f" Her facial expression clearly shows {fem_expr}." if fem_expr else ""
+            m_expr_clause = f" His facial expression clearly shows {male_expr}." if male_expr else ""
+            female_face_pos = (
+                f"{female_prefix.strip()} Close-up anime portrait of the female lead character.{f_expr_clause}"
+            )
+            male_face_pos = (
+                f"{male_prefix.strip()} Close-up anime portrait of the young man with short dark hair and masculine jawline.{m_expr_clause}"
+            )
+        else:
+            faceless_tags = "faceless male, shaded face, hair over eyes, eyes hidden by shadow" if (faceless_male_mode and m_has_head) else ""
+            if all_body_only:
+                view_tags = "head out of frame, headless, cropped body focus, no face"
+            elif f_body_only:
+                view_tags = "head out of frame, body focus, no visible face"
+            elif f_back:
+                view_tags = "from behind, back of head, facing away, hair from behind, no visible face"
+            elif f_top_hidden:
+                view_tags = "no visible face, hidden face, top of head, head down"
+            else:
+                view_tags = ""
+
+            if ptype == "FEMALE_ONLY":
+                parts = [eff_female_prefix, view_tags, booru_tags, "" if f_no_face else fem_expr]
+                global_pos = ", ".join(p for p in parts if p)
+                global_neg = female_neg_full
+                s2_dn = float(female_denoise)
+                use_f_lora = True
+            elif ptype == "MALE_ONLY":
+                m_view = "head out of frame, headless, body focus" if m_body_only else faceless_tags
+                parts = [eff_male_prefix, m_view, booru_tags, "" if (faceless_male_mode or m_body_only) else male_expr]
+                global_pos = ", ".join(p for p in parts if p)
+                global_neg = male_neg_full
+                s2_dn = float(male_denoise)
+                use_f_lora = False
+            elif ptype == "BOTH":
+                parts = [eff_both_prefix, view_tags, booru_tags]
+                global_pos = ", ".join(p for p in parts if p)
+                global_neg = f"{base_negative.strip()}{no_face_neg}"
+                s2_dn = float(both_denoise)
+                use_f_lora = False
+            else:
+                parts = [no_char_prefix.strip(), booru_tags]
+                global_pos = ", ".join(p for p in parts if p)
+                global_neg = f"{base_negative.strip()}, 1girl, 1boy, person, face, woman, man"
+                s2_dn = float(no_char_denoise)
+                use_f_lora = False
+
+            female_face_pos = ", ".join(p for p in [female_prefix.strip(), fem_expr] if p)
+            male_face_pos = ", ".join(p for p in [male_prefix.strip(), male_expr] if p)
+
+        f_cnt = sum(1 for x in parsed["face_map"] if x["gender"] == "FEMALE")
+        m_cnt = sum(1 for x in parsed["face_map"] if x["gender"] == "MALE")
+        debug_info = (
+            f"[{ptype} | F={fhead} | M={mhead}] LoRA_F={use_f_lora} | dn={s2_dn:.2f} | FacelessM={faceless_male_mode} | Faces(F={f_cnt}, M={m_cnt})\n"
+            f"Cloth: {clothing_state}\n"
+            f"F_Expr: {fem_expr}\n"
+            f"M_Expr: {male_expr}\n"
+            f"Global: {global_pos[:260]}"
+        )
+        return (
+            ptype, stage1_prompt, global_pos, global_neg,
+            female_face_pos, male_face_pos, male_neg_full,
+            s2_dn, use_f_lora, face_map_json, debug_info,
+        )
+
+
+class MangaUnloadQwen4Server:
+    """Stops the resident Qwen4-35B llama-server after Pass 1 finishes so Stage 1 gets full VRAM."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "text": ("STRING", {"forceInput": True}),
+                "unload_qwen4": ("BOOLEAN", {"default": True}),
+            }
+        }
+
+    RETURN_TYPES = ("STRING",)
+    RETURN_NAMES = ("text",)
+    FUNCTION = "run"
+    CATEGORY = "image/manga"
+
+    def run(self, text, unload_qwen4):
+        if unload_qwen4:
+            _stop_qwen4_managed_server()
+        return (text,)
+
+
+class MangaRouteModelClip:
+    """Switches between Female-LoRA branch and Neutral/Male branch based on router boolean."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "use_female_branch": ("BOOLEAN", {"forceInput": True}),
+                "female_model": ("MODEL",),
+                "female_clip": ("CLIP",),
+                "neutral_model": ("MODEL",),
+                "neutral_clip": ("CLIP",),
+            }
+        }
+
+    RETURN_TYPES = ("MODEL", "CLIP")
+    RETURN_NAMES = ("model", "clip")
+    FUNCTION = "switch"
+    CATEGORY = "image/manga"
+
+    def switch(self, use_female_branch, female_model, female_clip, neutral_model, neutral_clip):
+        if use_female_branch:
+            return (female_model, female_clip)
+        return (neutral_model, neutral_clip)
+
+
+class MangaSplitFaceSEGSByGender:
+    """Splits face SEGS into (female_segs, male_segs) in <1ms using Pass 1 Qwen4 face_gender_map."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "segs": ("SEGS",),
+                "panel_type": ("STRING", {"forceInput": True}),
+                "face_gender_map": ("STRING", {"forceInput": True}),
+            }
+        }
+
+    RETURN_TYPES = ("SEGS", "SEGS")
+    RETURN_NAMES = ("female_segs", "male_segs")
+    FUNCTION = "split"
+    CATEGORY = "image/manga"
+
+    def split(self, segs, panel_type, face_gender_map):
+        import json
+
+        shape, items = segs
+        empty = (shape, [])
+        ptype = str(panel_type).strip().upper()
+
+        skip_male = False
+        skip_female = False
+        fmap = []
+        try:
+            raw_obj = json.loads(face_gender_map) if face_gender_map else []
+            if isinstance(raw_obj, dict):
+                skip_male = bool(raw_obj.get("skip_male", False))
+                skip_female = bool(raw_obj.get("skip_female", False))
+                fmap = raw_obj.get("faces", []) or []
+            elif isinstance(raw_obj, list):
+                fmap = raw_obj
+        except Exception:
+            fmap = []
+
+        if not items or ptype == "NO_CHAR":
+            return (empty, empty)
+        if ptype == "FEMALE_ONLY":
+            return (empty if skip_female else segs, empty)
+        if ptype == "MALE_ONLY":
+            return (empty, empty if skip_male else segs)
+
+        h, w = max(1, int(shape[0])), max(1, int(shape[1]))
+        fem_items, male_items = [], []
+        for seg in items:
+            x1, y1, x2, y2 = [float(v) for v in seg.bbox]
+            nb = (x1 / w, y1 / h, x2 / w, y2 / h)
+            best_g, best_score = "FEMALE", -1e9
+            for entry in fmap:
+                eb = entry.get("norm_box")
+                if not eb or len(eb) != 4:
+                    continue
+                sc = _box_iou_norm(nb, eb)
+                if sc <= 0.0:
+                    cx1, cy1 = (nb[0] + nb[2]) * 0.5, (nb[1] + nb[3]) * 0.5
+                    cx2, cy2 = (eb[0] + eb[2]) * 0.5, (eb[1] + eb[3]) * 0.5
+                    sc = -((cx1 - cx2) ** 2 + (cy1 - cy2) ** 2)
+                if sc > best_score:
+                    best_score = sc
+                    best_g = str(entry.get("gender", "FEMALE")).upper()
+            if best_g == "MALE":
+                if not skip_male:
+                    male_items.append(seg)
+            else:
+                if not skip_female:
+                    fem_items.append(seg)
+
+        return ((shape, fem_items), (shape, male_items))
+
+
+class MangaStage1QwenSelector:
+    """Clean 2-option dropdown to switch Stage 1 between NoctQA_V1 (default) and Qwen-2.1-UC,
+    automatically outputting the matched ColorMatch strength and stage1_name for disk caching.
+    """
+
+    NOCT_MODEL = "NoctQA_V1_int8_convrot.safetensors"
+    UC_MODEL = "qwen-image-2.1-UC-fp8.safetensors"
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "stage1_model": ([cls.NOCT_MODEL, cls.UC_MODEL], {"default": cls.NOCT_MODEL}),
+                "weight_dtype": (["default", "fp8_e4m3fn", "fp8_e4m3fn_fast", "fp8_e5m2"], {"default": "default"}),
+                "noct_colormatch_strength": ("FLOAT", {"default": 0.25, "min": 0.0, "max": 1.0, "step": 0.05}),
+                "uc_colormatch_strength": ("FLOAT", {"default": 0.20, "min": 0.0, "max": 1.0, "step": 0.05}),
+            }
+        }
+
+    RETURN_TYPES = ("MODEL", "FLOAT", "STRING")
+    RETURN_NAMES = ("model", "colormatch_strength", "stage1_name")
+    FUNCTION = "load"
+    CATEGORY = "image/manga"
+
+    def load(self, stage1_model, weight_dtype, noct_colormatch_strength, uc_colormatch_strength):
+        import nodes as comfy_nodes
+
+        loader = comfy_nodes.NODE_CLASS_MAPPINGS["UNETLoader"]()
+        (model,) = loader.load_unet(unet_name=stage1_model, weight_dtype=weight_dtype)
+        cm = float(noct_colormatch_strength) if stage1_model == self.NOCT_MODEL else float(uc_colormatch_strength)
+        return (model, cm, stage1_model)
+
+
+def _stage1_slug(name):
+    s = (name or "noctqa").lower()
+    if "noct" in s:
+        return "noctqa"
+    if "uc" in s:
+        return "qwen21uc"
+    return "".join(c if c.isalnum() else "_" for c in os.path.splitext(s)[0])[:24]
+
+
+class MangaSaveStage1Cache:
+    """Saves Stage 1 (NoctQA_V1 / Qwen-2.1-UC) redrawn panel PNG into <manga_dir>/.v13_cache/stage1/."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "orig_panel": ("IMAGE",),
+                "stage1_image": ("IMAGE",),
+                "stage1_name": ("STRING", {"default": "NoctQA_V1_int8_convrot.safetensors"}),
+            },
+            "optional": {
+                "cache_dir": ("STRING", {"default": ""}),
+                "source_file_path": ("STRING", {"forceInput": True}),
+            },
+        }
+
+    RETURN_TYPES = ("IMAGE", "STRING")
+    RETURN_NAMES = ("stage1_image", "cache_path")
+    FUNCTION = "save_cache"
+    CATEGORY = "image/manga"
+
+    def save_cache(self, orig_panel, stage1_image, stage1_name, cache_dir="", source_file_path=""):
+        from PIL import Image
+
+        sha = _panel_sha1_from_tensor(orig_panel)
+        slug = _stage1_slug(stage1_name)
+        s1_dir = os.path.join(_resolve_v13_cache_root(cache_dir, source_file_path), "stage1")
+        os.makedirs(s1_dir, exist_ok=True)
+        out_path = os.path.join(s1_dir, f"{slug}_{sha}.png")
+        arr = (stage1_image[0, :, :, :3].detach().cpu().numpy().clip(0, 1) * 255.0).astype(np.uint8)
+        tmp_p = out_path + ".tmp.png"
+        Image.fromarray(arr, mode="RGB").save(tmp_p, format="PNG")
+        os.replace(tmp_p, out_path)
+        logging.info("MangaSaveStage1Cache: saved %s (%dx%d)", out_path, arr.shape[1], arr.shape[0])
+        return (stage1_image, out_path)
+
+
+class MangaLoadStage1Cache:
+    """Loads pre-rendered Stage 1 PNG from <manga_dir>/.v13_cache/stage1/ in <20ms with ZERO NoctQA/Qwen VRAM."""
+
+    NOCT_MODEL = "NoctQA_V1_int8_convrot.safetensors"
+    UC_MODEL = "qwen-image-2.1-UC-fp8.safetensors"
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "orig_panel": ("IMAGE",),
+                "stage1_model": ([cls.NOCT_MODEL, cls.UC_MODEL], {"default": cls.NOCT_MODEL}),
+                "noct_colormatch_strength": ("FLOAT", {"default": 0.25, "min": 0.0, "max": 1.0, "step": 0.05}),
+                "uc_colormatch_strength": ("FLOAT", {"default": 0.20, "min": 0.0, "max": 1.0, "step": 0.05}),
+            },
+            "optional": {
+                "cache_dir": ("STRING", {"default": ""}),
+                "source_file_path": ("STRING", {"forceInput": True}),
+            },
+        }
+
+    RETURN_TYPES = ("IMAGE", "FLOAT")
+    RETURN_NAMES = ("stage1_image", "colormatch_strength")
+    FUNCTION = "load_cache"
+    CATEGORY = "image/manga"
+
+    def load_cache(self, orig_panel, stage1_model, noct_colormatch_strength, uc_colormatch_strength, cache_dir="", source_file_path=""):
+        from PIL import Image
+
+        sha = _panel_sha1_from_tensor(orig_panel)
+        slug = _stage1_slug(stage1_model)
+        s1_dir = os.path.join(_resolve_v13_cache_root(cache_dir, source_file_path), "stage1")
+        path = os.path.join(s1_dir, f"{slug}_{sha}.png")
+        if not os.path.isfile(path):
+            raise FileNotFoundError(
+                f"Stage 1 快取檔不存在：{path}\n"
+                f"請先執行 Phase 2 (manga_auto_workflow_v13_batch_2_stage1.json) 產生 {stage1_model} 的底圖快取！"
+            )
+        im = Image.open(path).convert("RGB")
+        arr = np.asarray(im, dtype=np.float32) / 255.0
+        tensor = torch.from_numpy(arr)[None]
+        cm = float(noct_colormatch_strength) if stage1_model == self.NOCT_MODEL else float(uc_colormatch_strength)
+        logging.info("MangaLoadStage1Cache: HIT %s (%dx%d)", path, im.width, im.height)
+        return (tensor, cm)
+
+
+class MangaSaveImagePath:
+    """Saves image(s) directly to any normal Windows absolute directory path (e.g. D:\\manga\\out)
+    while also showing a live preview inside ComfyUI."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "images": ("IMAGE",),
+                "output_dir": (
+                    "STRING",
+                    {"default": r"PATH_TO_OUTPUT_DIR"},
+                ),
+                "filename_prefix": ("STRING", {"default": "v13_page"}),
+                "format": (["png", "webp", "jpg"], {"default": "png"}),
+                "quality": ("INT", {"default": 95, "min": 60, "max": 100, "step": 1}),
+                "overwrite": ("BOOLEAN", {"default": False}),
+            },
+            "optional": {
+                "source_filename": ("STRING", {"forceInput": True}),
+            },
+        }
+
+    RETURN_TYPES = ("STRING",)
+    RETURN_NAMES = ("saved_path",)
+    FUNCTION = "save"
+    OUTPUT_NODE = True
+    CATEGORY = "image/manga"
+
+    def save(self, images, output_dir, filename_prefix, format, quality, overwrite, source_filename=""):
+        import time
+        import folder_paths
+        from PIL import Image
+
+        out_dir = (output_dir or "").strip() or folder_paths.get_output_directory()
+        os.makedirs(out_dir, exist_ok=True)
+        temp_dir = folder_paths.get_temp_directory()
+        os.makedirs(temp_dir, exist_ok=True)
+
+        ext = format.lower()
+        pil_fmt = {"png": "PNG", "webp": "WEBP", "jpg": "JPEG"}[ext]
+        src_stem = os.path.splitext(os.path.basename((source_filename or "").strip()))[0]
+        base_stem = src_stem if src_stem else ((filename_prefix or "v13_page").strip() or "v13_page")
+
+        ui_images = []
+        last_saved = ""
+        n_batch = int(images.shape[0])
+        for i in range(n_batch):
+            arr = (images[i, :, :, :3].detach().cpu().numpy().clip(0, 1) * 255.0).astype(np.uint8)
+            pil = Image.fromarray(arr, mode="RGB")
+
+            if src_stem and n_batch == 1 and overwrite:
+                out_path = os.path.join(out_dir, f"{base_stem}.{ext}")
+            elif src_stem and n_batch == 1 and not os.path.exists(os.path.join(out_dir, f"{base_stem}.{ext}")):
+                out_path = os.path.join(out_dir, f"{base_stem}.{ext}")
+            else:
+                idx = 1
+                while True:
+                    cand = os.path.join(out_dir, f"{base_stem}_{idx:04d}.{ext}")
+                    if overwrite and i == 0 and idx == 1:
+                        out_path = cand
+                        break
+                    if not os.path.exists(cand):
+                        out_path = cand
+                        break
+                    idx += 1
+
+            save_kwargs = {}
+            if pil_fmt in ("WEBP", "JPEG"):
+                save_kwargs["quality"] = int(quality)
+            pil.save(out_path, format=pil_fmt, **save_kwargs)
+            last_saved = out_path
+            logging.info("MangaSaveImagePath: saved -> %s", out_path)
+
+            # Save temp preview so ComfyUI displays the image right on the node
+            prev_name = f"v13_prev_{int(time.time() * 1000)}_{i}.png"
+            pil.save(os.path.join(temp_dir, prev_name), format="PNG")
+            ui_images.append({"filename": prev_name, "subfolder": "", "type": "temp"})
+
+        return {"ui": {"images": ui_images}, "result": (last_saved,)}
+
+
+class MangaBatchPhaseDone:
+    """Lightweight output sink for Phase 1 (Qwen4 cache) and Phase 2 (Stage 1 cache) batch runs."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "status_text": ("STRING", {"forceInput": True}),
+                "phase_label": ("STRING", {"default": "Phase Done"}),
+            }
+        }
+
+    RETURN_TYPES = ()
+    FUNCTION = "finish"
+    OUTPUT_NODE = True
+    CATEGORY = "image/manga"
+
+    def finish(self, status_text, phase_label):
+        msg = f"[{phase_label}] {status_text}"
+        logging.info("MangaBatchPhaseDone: %s", msg[:240])
+        return {"ui": {"text": [msg]}}
+
+
 NODE_CLASS_MAPPINGS = {
     "MangaTextProtection": MangaTextProtection,
     "MangaDialogueTextProtection": MangaDialogueTextProtection,
@@ -1213,6 +2900,18 @@ NODE_CLASS_MAPPINGS = {
     "MangaManualSupplement": MangaManualSupplement,
     "MangaPanelCharacterDetector": MangaPanelCharacterDetector,
     "MangaVLMTargetGrounding": MangaVLMTargetGrounding,
+    "MangaUncensoredVLCaption": MangaUncensoredVLCaption,
+    "MangaQwen4VLCaption": MangaQwen4VLCaption,
+    "MangaDepthAnythingV2": MangaDepthAnythingV2,
+    "MangaQwen4GenderRouter": MangaQwen4GenderRouter,
+    "MangaUnloadQwen4Server": MangaUnloadQwen4Server,
+    "MangaRouteModelClip": MangaRouteModelClip,
+    "MangaSplitFaceSEGSByGender": MangaSplitFaceSEGSByGender,
+    "MangaStage1QwenSelector": MangaStage1QwenSelector,
+    "MangaSaveStage1Cache": MangaSaveStage1Cache,
+    "MangaLoadStage1Cache": MangaLoadStage1Cache,
+    "MangaSaveImagePath": MangaSaveImagePath,
+    "MangaBatchPhaseDone": MangaBatchPhaseDone,
 }
 NODE_DISPLAY_NAME_MAPPINGS = {
     "MangaTextProtection": "Manga Text Protection",
@@ -1228,4 +2927,16 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "MangaManualSupplement": "Manga Manual Mask Supplement",
     "MangaPanelCharacterDetector": "Manga Panel Character Detector (V9)",
     "MangaVLMTargetGrounding": "Manga VLM Target Grounding (V9)",
+    "MangaUncensoredVLCaption": "Manga Uncensored VL Caption (Qwen3-VL-NSFW)",
+    "MangaQwen4VLCaption": "Manga Qwen4-35B-A3B VL Caption (llama.cpp)",
+    "MangaDepthAnythingV2": "Manga Depth Anything V2 (Anima LLLite Depth)",
+    "MangaQwen4GenderRouter": "Manga Qwen4-35B 1v1 Gender & Prompt Router (V13)",
+    "MangaUnloadQwen4Server": "Manga Unload Qwen4 Server (V13 VRAM Free)",
+    "MangaRouteModelClip": "Manga Conditional Model & CLIP Switch (V13)",
+    "MangaSplitFaceSEGSByGender": "Manga Split Face SEGS by 1v1 Gender (V13)",
+    "MangaStage1QwenSelector": "Manga Stage 1 Qwen Selector (NoctQA / UC)",
+    "MangaSaveStage1Cache": "Manga Save Stage 1 Disk Cache (V13 Phase 2)",
+    "MangaLoadStage1Cache": "Manga Load Stage 1 Disk Cache (V13 Phase 3)",
+    "MangaSaveImagePath": "Manga Save Image (Normal Windows Path)",
+    "MangaBatchPhaseDone": "Manga Batch Phase Cache Sink (V13)",
 }
